@@ -1,5 +1,5 @@
-const ACCESS_KEY = 'hrms_access_token';
-const REFRESH_KEY = 'hrms_refresh_token';
+const ACCESS_KEY = '8f3c9a7e2d1b6f405a8c7e9d3b2f1a6c9e4d7b0a5f8c2e1d6a9b3f704c5e8d21';
+const REFRESH_KEY = '5d9a2c7f1e8b4a603f6d9c2e7b1a5f804e3c8d6b2a9f7e1c5d0b4a8f6e2c9137';
 const API_BASE = `${(import.meta.env.VITE_API_URL || '').replace(/\/$/, '')}/api`;
 
 export function getAccessToken() {
