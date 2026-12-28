@@ -1,5 +1,6 @@
 const ACCESS_KEY = 'hrms_access_token';
 const REFRESH_KEY = 'hrms_refresh_token';
+const API_BASE = `${(import.meta.env.VITE_API_URL || '').replace(/\/$/, '')}/api`;
 
 export function getAccessToken() {
   return localStorage.getItem(ACCESS_KEY);
@@ -26,7 +27,7 @@ async function rotateRefreshToken() {
   if (!refreshToken) return null;
 
   if (!refreshPromise) {
-    refreshPromise = fetch('/api/auth/refresh', {
+    refreshPromise = fetch(`${API_BASE}/auth/refresh`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refreshToken }),
@@ -70,7 +71,7 @@ export async function apiRequest(path, options = {}) {
     if (token) reqHeaders.Authorization = `Bearer ${token}`;
   }
 
-  const res = await fetch(path.startsWith('http') ? path : `/api${path}`, {
+  const res = await fetch(path.startsWith('http') ? path : `${API_BASE}${path}`, {
     method,
     headers: reqHeaders,
     body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
