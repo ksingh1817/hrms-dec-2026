@@ -1,0 +1,480 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { prisma } from '../../config/prisma.js';
+import { asyncHandler } from '../../utils/asyncHandler.js';
+import { AppError } from '../../utils/AppError.js';
+import { formatIsoDate, getMonthRangeUtc, toUtcDateOnly } from '../../utils/dates.js';
+import { evaluateAttendance } from '../../utils/domainLogic.js';
+import { getActivePolicy, resolveEmployeeShift } from '../../utils/policyHelper.js';
+import { recordAuditLog } from '../../utils/audit.js';
+import { authenticate } from '../../middleware/auth.js';
+import { hasPermission, requireAnyPermission, requirePermission } from '../../middleware/rbac.js';
+import { validate } from '../../middleware/validate.js';
+
+const router = Router();
+router.use(authenticate);
+
+const clockSchema = z.object({
+  notes: z.string().max(300).optional().nullable(),
+  workFromHome: z.boolean().optional().default(false),
+});
+
+const manualAttendanceSchema = z.object({
+  employeeId: z.string().uuid(),
+  date: z.string().min(8),
+  clockIn: z.string().optional().nullable(),
+  clockOut: z.string().optional().nullable(),
+  status: z
+    .enum(['PRESENT', 'LATE', 'HALF_DAY', 'ABSENT', 'ON_LEAVE', 'WEEKEND', 'HOLIDAY', 'WORK_FROM_HOME'])
+    .optional(),
+  notes: z.string().max(300).optional().nullable(),
+});
+
+const regularizationCreateSchema = z.object({
+  date: z.string().min(8),
+  requestedClockIn: z.string().min(8),
+  requestedClockOut: z.string().min(8),
+  reason: z.string().min(5).max(500),
+});
+
+const regularizationReviewSchema = z.object({
+  action: z.enum(['APPROVE', 'REJECT']),
+  reviewComment: z.string().max(400).optional().nullable(),
+});
+
+router.get(
+  '/today',
+  requireAnyPermission('attendance:clock', 'attendance:read_own'),
+  asyncHandler(async (req, res) => {
+    if (!req.user.employeeId) {
+      return res.json({ success: true, data: { record: null, shift: null, policy: null } });
+    }
+    const today = toUtcDateOnly(new Date());
+    const [record, shiftInfo, policy] = await Promise.all([
+      prisma.attendanceRecord.findUnique({
+        where: { employeeId_date: { employeeId: req.user.employeeId, date: today } },
+        include: { shift: true },
+      }),
+      resolveEmployeeShift(req.user.employeeId, today),
+      getActivePolicy(),
+    ]);
+
+    res.json({
+      success: true,
+      data: {
+        date: formatIsoDate(today),
+        record,
+        shift: shiftInfo.shift,
+        weekendDays: shiftInfo.weekendDaysOverride || policy?.weekendDays || [0, 6],
+        policy: policy
+          ? {
+              weekendDays: policy.weekendDays,
+              workHoursPerDay: policy.workHoursPerDay,
+              defaultGraceMinutes: policy.defaultGraceMinutes,
+              overtimeEnabled: policy.overtimeEnabled,
+            }
+          : null,
+      },
+    });
+  })
+);
+
+router.post(
+  '/clock-in',
+  requirePermission('attendance:clock'),
+  validate({ body: clockSchema }),
+  asyncHandler(async (req, res) => {
+    const employeeId = req.user.employeeId;
+    if (!employeeId) throw AppError.badRequest('No employee profile linked to this account');
+
+    const now = new Date();
+    const today = toUtcDateOnly(now);
+
+    const existing = await prisma.attendanceRecord.findUnique({
+      where: { employeeId_date: { employeeId, date: today } },
+    });
+    if (existing?.clockIn) {
+      throw AppError.conflict('You have already clocked in today');
+    }
+
+    const [policy, shiftInfo] = await Promise.all([
+      getActivePolicy(),
+      resolveEmployeeShift(employeeId, today),
+    ]);
+
+    const evaluation = evaluateAttendance({
+      date: today,
+      clockIn: now,
+      clockOut: null,
+      shift: shiftInfo.shift,
+      policy,
+      holidays: policy?.holidays || [],
+      weekendDaysOverride: shiftInfo.weekendDaysOverride,
+    });
+
+    const finalStatus =
+      req.body.workFromHome && !evaluation.isWeekend && !evaluation.isHoliday
+        ? 'WORK_FROM_HOME'
+        : evaluation.status;
+
+    const record = await prisma.attendanceRecord.upsert({
+      where: { employeeId_date: { employeeId, date: today } },
+      update: {
+        shiftId: shiftInfo.shift?.id || null,
+        clockIn: now,
+        breakMinutes: evaluation.breakMinutes,
+        lateMinutes: evaluation.lateMinutes,
+        isWeekend: evaluation.isWeekend,
+        isHoliday: evaluation.isHoliday,
+        status: finalStatus,
+        source: 'WEB',
+        notes: req.body.notes,
+      },
+      create: {
+        employeeId,
+        shiftId: shiftInfo.shift?.id || null,
+        date: today,
+        clockIn: now,
+        breakMinutes: evaluation.breakMinutes,
+        lateMinutes: evaluation.lateMinutes,
+        isWeekend: evaluation.isWeekend,
+        isHoliday: evaluation.isHoliday,
+        status: finalStatus,
+        source: 'WEB',
+        notes: req.body.notes,
+      },
+      include: { shift: true },
+    });
+
+    res.status(201).json({ success: true, data: record });
+  })
+);
+
+router.post(
+  '/clock-out',
+  requirePermission('attendance:clock'),
+  validate({ body: clockSchema.partial() }),
+  asyncHandler(async (req, res) => {
+    const employeeId = req.user.employeeId;
+    if (!employeeId) throw AppError.badRequest('No employee profile linked to this account');
+
+    const now = new Date();
+    const today = toUtcDateOnly(now);
+
+    const existing = await prisma.attendanceRecord.findUnique({
+      where: { employeeId_date: { employeeId, date: today } },
+    });
+    if (!existing?.clockIn) {
+      throw AppError.badRequest('Please clock in first before clocking out');
+    }
+    if (existing.clockOut) {
+      throw AppError.conflict('You have already clocked out today');
+    }
+
+    const [policy, shiftInfo] = await Promise.all([
+      getActivePolicy(),
+      resolveEmployeeShift(employeeId, today),
+    ]);
+
+    const evaluation = evaluateAttendance({
+      date: today,
+      clockIn: existing.clockIn,
+      clockOut: now,
+      shift: shiftInfo.shift,
+      policy,
+      holidays: policy?.holidays || [],
+      weekendDaysOverride: shiftInfo.weekendDaysOverride,
+    });
+
+    const preserveWfh = existing.status === 'WORK_FROM_HOME' && !evaluation.isWeekend && !evaluation.isHoliday;
+
+    const record = await prisma.attendanceRecord.update({
+      where: { id: existing.id },
+      data: {
+        clockOut: now,
+        totalMinutes: evaluation.totalMinutes,
+        effectiveMinutes: evaluation.effectiveMinutes,
+        breakMinutes: evaluation.breakMinutes,
+        lateMinutes: evaluation.lateMinutes,
+        earlyExitMinutes: evaluation.earlyExitMinutes,
+        overtimeMinutes: evaluation.overtimeMinutes,
+        status: preserveWfh ? 'WORK_FROM_HOME' : evaluation.status,
+        notes: req.body.notes ?? existing.notes,
+      },
+      include: { shift: true },
+    });
+
+    res.json({ success: true, data: record });
+  })
+);
+
+router.get(
+  '/records',
+  requireAnyPermission('attendance:read_own', 'attendance:read_all'),
+  asyncHandler(async (req, res) => {
+    const canReadAll = hasPermission(req.user, 'attendance:read_all');
+    const year = Number(req.query.year || new Date().getUTCFullYear());
+    const month = Number(req.query.month || new Date().getUTCMonth() + 1);
+    const { periodStart, periodEnd } = getMonthRangeUtc(year, month);
+
+    const where = {
+      date: { gte: periodStart, lte: periodEnd },
+    };
+
+    if (!canReadAll || req.query.scope === 'me') {
+      if (!req.user.employeeId) return res.json({ success: true, data: [] });
+      where.employeeId = req.user.employeeId;
+    } else if (req.query.employeeId) {
+      where.employeeId = String(req.query.employeeId);
+    }
+
+    if (req.query.status) {
+      where.status = String(req.query.status);
+    }
+
+    const records = await prisma.attendanceRecord.findMany({
+      where,
+      orderBy: [{ date: 'desc' }, { employee: { employeeCode: 'asc' } }],
+      include: {
+        employee: {
+          select: {
+            id: true,
+            employeeCode: true,
+            firstName: true,
+            lastName: true,
+            department: { select: { name: true } },
+          },
+        },
+        shift: { select: { id: true, name: true, code: true, startTime: true, endTime: true, color: true } },
+      },
+    });
+
+    const summary = records.reduce(
+      (acc, r) => {
+        acc.total += 1;
+        acc[r.status] = (acc[r.status] || 0) + 1;
+        acc.totalEffectiveMinutes += r.effectiveMinutes || 0;
+        acc.totalLateMinutes += r.lateMinutes || 0;
+        acc.totalOvertimeMinutes += r.overtimeMinutes || 0;
+        return acc;
+      },
+      { total: 0, totalEffectiveMinutes: 0, totalLateMinutes: 0, totalOvertimeMinutes: 0 }
+    );
+
+    res.json({ success: true, data: { records, summary, period: { year, month } } });
+  })
+);
+
+router.post(
+  '/manual',
+  requirePermission('attendance:manage'),
+  validate({ body: manualAttendanceSchema }),
+  asyncHandler(async (req, res) => {
+    const { employeeId, status, notes } = req.body;
+    const date = toUtcDateOnly(req.body.date);
+    if (!date) throw AppError.badRequest('Invalid attendance date');
+
+    const clockIn = req.body.clockIn ? new Date(req.body.clockIn) : null;
+    const clockOut = req.body.clockOut ? new Date(req.body.clockOut) : null;
+    if (clockIn && clockOut && clockOut <= clockIn) {
+      throw AppError.badRequest('Clock-out must be after clock-in');
+    }
+
+    const [policy, shiftInfo] = await Promise.all([
+      getActivePolicy(),
+      resolveEmployeeShift(employeeId, date),
+    ]);
+
+    const evaluation = evaluateAttendance({
+      date,
+      clockIn,
+      clockOut,
+      shift: shiftInfo.shift,
+      policy,
+      holidays: policy?.holidays || [],
+      weekendDaysOverride: shiftInfo.weekendDaysOverride,
+    });
+
+    const record = await prisma.attendanceRecord.upsert({
+      where: { employeeId_date: { employeeId, date } },
+      update: {
+        shiftId: shiftInfo.shift?.id || null,
+        clockIn,
+        clockOut,
+        ...evaluation,
+        status: status || evaluation.status,
+        source: 'MANUAL',
+        notes,
+      },
+      create: {
+        employeeId,
+        shiftId: shiftInfo.shift?.id || null,
+        date,
+        clockIn,
+        clockOut,
+        ...evaluation,
+        status: status || evaluation.status,
+        source: 'MANUAL',
+        notes,
+      },
+    });
+
+    await recordAuditLog({
+      req,
+      action: 'ATTENDANCE_MANUAL_UPSERT',
+      entityType: 'AttendanceRecord',
+      entityId: record.id,
+      summary: `Manually recorded attendance (${record.status}) for ${req.body.date}.`,
+    });
+
+    res.status(201).json({ success: true, data: record });
+  })
+);
+
+// Regularization Requests
+router.get(
+  '/regularizations',
+  requireAnyPermission('attendance:read_own', 'attendance:read_all', 'attendance:manage'),
+  asyncHandler(async (req, res) => {
+    const canViewAll = hasPermission(req.user, 'attendance:read_all') || hasPermission(req.user, 'attendance:manage');
+    const where = {};
+    if (!canViewAll || req.query.scope === 'me') {
+      if (!req.user.employeeId) return res.json({ success: true, data: [] });
+      where.employeeId = req.user.employeeId;
+    }
+    if (req.query.status) where.status = String(req.query.status);
+
+    const list = await prisma.attendanceRegularization.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      include: {
+        employee: {
+          select: { id: true, employeeCode: true, firstName: true, lastName: true, department: { select: { name: true } } },
+        },
+        reviewedBy: { select: { id: true, firstName: true, lastName: true } },
+        attendanceRecord: { select: { id: true, status: true, clockIn: true, clockOut: true, lateMinutes: true } },
+      },
+    });
+    res.json({ success: true, data: list });
+  })
+);
+
+router.post(
+  '/regularizations',
+  requirePermission('attendance:clock'),
+  validate({ body: regularizationCreateSchema }),
+  asyncHandler(async (req, res) => {
+    if (!req.user.employeeId) throw AppError.badRequest('No employee profile linked');
+    const date = toUtcDateOnly(req.body.date);
+    const requestedClockIn = new Date(req.body.requestedClockIn);
+    const requestedClockOut = new Date(req.body.requestedClockOut);
+    if (!date || Number.isNaN(requestedClockIn.getTime()) || Number.isNaN(requestedClockOut.getTime())) {
+      throw AppError.badRequest('Invalid date or time values');
+    }
+    if (requestedClockOut <= requestedClockIn) {
+      throw AppError.badRequest('Requested clock-out must be after clock-in');
+    }
+
+    const existingRecord = await prisma.attendanceRecord.findUnique({
+      where: { employeeId_date: { employeeId: req.user.employeeId, date } },
+    });
+
+    const created = await prisma.attendanceRegularization.create({
+      data: {
+        attendanceRecordId: existingRecord?.id || null,
+        employeeId: req.user.employeeId,
+        date,
+        requestedClockIn,
+        requestedClockOut,
+        reason: req.body.reason,
+        status: 'PENDING',
+      },
+    });
+    res.status(201).json({ success: true, data: created });
+  })
+);
+
+router.post(
+  '/regularizations/:id/review',
+  requirePermission('attendance:manage'),
+  validate({ body: regularizationReviewSchema }),
+  asyncHandler(async (req, res) => {
+    const reg = await prisma.attendanceRegularization.findUnique({
+      where: { id: req.params.id },
+    });
+    if (!reg) throw AppError.notFound('Regularization request not found');
+    if (reg.status !== 'PENDING') {
+      throw AppError.badRequest(`Request is already ${reg.status}`);
+    }
+
+    const { action, reviewComment } = req.body;
+    const status = action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
+
+    const result = await prisma.$transaction(async (tx) => {
+      let recordId = reg.attendanceRecordId;
+      if (action === 'APPROVE') {
+        const [policy, shiftInfo] = await Promise.all([
+          getActivePolicy(),
+          resolveEmployeeShift(reg.employeeId, reg.date),
+        ]);
+        const evaluation = evaluateAttendance({
+          date: reg.date,
+          clockIn: reg.requestedClockIn,
+          clockOut: reg.requestedClockOut,
+          shift: shiftInfo.shift,
+          policy,
+          holidays: policy?.holidays || [],
+          weekendDaysOverride: shiftInfo.weekendDaysOverride,
+        });
+
+        const upserted = await tx.attendanceRecord.upsert({
+          where: { employeeId_date: { employeeId: reg.employeeId, date: reg.date } },
+          update: {
+            shiftId: shiftInfo.shift?.id || null,
+            clockIn: reg.requestedClockIn,
+            clockOut: reg.requestedClockOut,
+            ...evaluation,
+            isRegularized: true,
+            source: 'MANUAL',
+            notes: `Regularized: ${reg.reason}`,
+          },
+          create: {
+            employeeId: reg.employeeId,
+            shiftId: shiftInfo.shift?.id || null,
+            date: reg.date,
+            clockIn: reg.requestedClockIn,
+            clockOut: reg.requestedClockOut,
+            ...evaluation,
+            isRegularized: true,
+            source: 'MANUAL',
+            notes: `Regularized: ${reg.reason}`,
+          },
+        });
+        recordId = upserted.id;
+      }
+
+      return tx.attendanceRegularization.update({
+        where: { id: reg.id },
+        data: {
+          attendanceRecordId: recordId,
+          status,
+          reviewedById: req.user.employeeId || null,
+          reviewComment,
+          reviewedAt: new Date(),
+        },
+      });
+    });
+
+    await recordAuditLog({
+      req,
+      action: `ATTENDANCE_REG_${status}`,
+      entityType: 'AttendanceRegularization',
+      entityId: reg.id,
+      summary: `${status} attendance regularization for ${formatIsoDate(reg.date)}.`,
+    });
+
+    res.json({ success: true, data: result });
+  })
+);
+
+export default router;

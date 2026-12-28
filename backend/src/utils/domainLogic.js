@@ -1,0 +1,329 @@
+import { buildShiftWindow, isWeekendDay, isPublicHoliday, round2 } from './dates.js';
+
+/**
+ * Evaluate attendance metrics (late minutes, early exit, overtime, effective hours, status)
+ * against the active CompanyPolicy, Shift definition, and PublicHoliday calendar.
+ */
+export function evaluateAttendance({
+  date,
+  clockIn,
+  clockOut = null,
+  shift,
+  policy,
+  holidays = [],
+  weekendDaysOverride = null,
+}) {
+  const effectiveWeekends =
+    Array.isArray(weekendDaysOverride) && weekendDaysOverride.length > 0
+      ? weekendDaysOverride
+      : policy?.weekendDays?.length
+        ? policy.weekendDays
+        : [0, 6];
+
+  const isWeekend = isWeekendDay(date, effectiveWeekends);
+  const isHoliday = isPublicHoliday(date, holidays);
+  const breakMinutes = Number(shift?.breakMinutes ?? 60);
+  const graceMinutes = Number(shift?.gracePeriodMinutes ?? policy?.defaultGraceMinutes ?? 15);
+  const earlyExitGrace = Number(shift?.earlyExitGraceMinutes ?? policy?.earlyExitThresholdMinutes ?? 15);
+  const halfDayHours = Number(shift?.halfDayHours ?? policy?.halfDayHours ?? 4);
+  const fullDayHours = Number(shift?.fullDayHours ?? policy?.workHoursPerDay ?? 8);
+  const overtimeEnabled = policy?.overtimeEnabled ?? true;
+  const overtimeMinMinutes = Number(policy?.overtimeMinMinutes ?? 30);
+
+  const { scheduledStart, scheduledEnd } = buildShiftWindow(date, shift);
+
+  let lateMinutes = 0;
+  let earlyExitMinutes = 0;
+  let totalMinutes = 0;
+  let effectiveMinutes = 0;
+  let overtimeMinutes = 0;
+
+  if (clockIn) {
+    const inTime = new Date(clockIn);
+    const diffIn = Math.round((inTime.getTime() - scheduledStart.getTime()) / 60000);
+    if (!isWeekend && !isHoliday && diffIn > graceMinutes) {
+      lateMinutes = diffIn;
+    }
+
+    if (clockOut) {
+      const outTime = new Date(clockOut);
+      totalMinutes = Math.max(0, Math.round((outTime.getTime() - inTime.getTime()) / 60000));
+      effectiveMinutes = totalMinutes > breakMinutes ? totalMinutes - breakMinutes : totalMinutes;
+
+      if (!isWeekend && !isHoliday) {
+        const diffEarly = Math.round((scheduledEnd.getTime() - outTime.getTime()) / 60000);
+        if (diffEarly > earlyExitGrace) {
+          earlyExitMinutes = diffEarly;
+        }
+      }
+
+      const fullDayMinutes = Math.round(fullDayHours * 60);
+      if (overtimeEnabled) {
+        const extra = effectiveMinutes - fullDayMinutes;
+        if (extra >= overtimeMinMinutes) {
+          overtimeMinutes = extra;
+        }
+        // Working on a weekend or holiday counts entirely as overtime
+        if (isWeekend || isHoliday) {
+          overtimeMinutes = effectiveMinutes;
+        }
+      }
+    }
+  }
+
+  let status = 'ABSENT';
+  if (!clockIn) {
+    if (isHoliday) status = 'HOLIDAY';
+    else if (isWeekend) status = 'WEEKEND';
+    else status = 'ABSENT';
+  } else if (isHoliday) {
+    status = 'HOLIDAY';
+  } else if (isWeekend) {
+    status = 'WEEKEND';
+  } else if (clockOut) {
+    const effectiveHours = effectiveMinutes / 60;
+    if (effectiveHours < halfDayHours) {
+      status = 'HALF_DAY';
+    } else if (lateMinutes > 0) {
+      status = 'LATE';
+    } else {
+      status = 'PRESENT';
+    }
+  } else {
+    status = lateMinutes > 0 ? 'LATE' : 'PRESENT';
+  }
+
+  return {
+    isWeekend,
+    isHoliday,
+    breakMinutes: clockIn ? breakMinutes : 0,
+    totalMinutes,
+    effectiveMinutes,
+    lateMinutes,
+    earlyExitMinutes,
+    overtimeMinutes,
+    status,
+  };
+}
+
+/**
+ * Compute authoritative leave balance figures including overdrawn leaves.
+ */
+export function computeLeaveBalance(quota, leaveType = null, policy = null) {
+  const allocatedDays = Number(quota?.allocatedDays ?? 0);
+  const carriedForwardDays = Number(quota?.carriedForwardDays ?? 0);
+  const adjustmentDays = Number(quota?.adjustmentDays ?? 0);
+  const usedDays = Number(quota?.usedDays ?? 0);
+  const pendingDays = Number(quota?.pendingDays ?? 0);
+
+  const totalEntitledDays = round2(allocatedDays + carriedForwardDays + adjustmentDays);
+  const rawBalance = round2(totalEntitledDays - usedDays - pendingDays);
+  const overdrawnDays = round2(Math.max(0, usedDays - totalEntitledDays));
+  const projectedOverdrawnDays = round2(Math.max(0, usedDays + pendingDays - totalEntitledDays));
+
+  const allowOverdraw = Boolean(
+    (policy?.allowOverdrawnLeaves ?? true) && (leaveType?.allowOverdraw ?? false)
+  );
+  const maxOverdrawLimit = allowOverdraw
+    ? Math.min(
+        Number(leaveType?.maxOverdrawDays ?? policy?.maxOverdrawnDays ?? 0),
+        Number(policy?.maxOverdrawnDays ?? leaveType?.maxOverdrawDays ?? 0)
+      )
+    : 0;
+
+  return {
+    allocatedDays,
+    carriedForwardDays,
+    adjustmentDays,
+    totalEntitledDays,
+    usedDays,
+    pendingDays,
+    availableDays: rawBalance,
+    overdrawnDays,
+    projectedOverdrawnDays,
+    allowOverdraw,
+    maxOverdrawDays: round2(maxOverdrawLimit),
+    remainingOverdrawCapacity: allowOverdraw
+      ? round2(Math.max(0, maxOverdrawLimit - projectedOverdrawnDays))
+      : 0,
+  };
+}
+
+/**
+ * Validate whether a leave application of `requestedDays` fits within quota + overdraw policy.
+ * Returns { allowed, paidDays, overdrawnDays, reason }.
+ */
+export function evaluateLeaveApplication({ balance, requestedDays, leaveType, policy }) {
+  if (requestedDays <= 0) {
+    return {
+      allowed: false,
+      paidDays: 0,
+      overdrawnDays: 0,
+      reason: 'Selected date range contains 0 working days (all weekends or public holidays).',
+    };
+  }
+
+  // Unpaid leave never consumes paid entitlement; record all days as unpaid/overdrawn tracking
+  if (leaveType && !leaveType.isPaid) {
+    const allowedMax = Number(leaveType.maxOverdrawDays || 30);
+    if (balance.usedDays + balance.pendingDays + requestedDays > allowedMax && allowedMax > 0) {
+      return {
+        allowed: false,
+        paidDays: 0,
+        overdrawnDays: 0,
+        reason: `Exceeds maximum unpaid leave limit of ${allowedMax} days per year.`,
+      };
+    }
+    return {
+      allowed: true,
+      paidDays: 0,
+      overdrawnDays: round2(requestedDays),
+      reason: null,
+    };
+  }
+
+  const availableBefore = Math.max(0, balance.availableDays);
+  const paidDays = round2(Math.min(requestedDays, availableBefore));
+  const newOverdrawn = round2(Math.max(0, requestedDays - availableBefore));
+
+  if (newOverdrawn > 0) {
+    const policyAllows = policy?.allowOverdrawnLeaves ?? true;
+    const typeAllows = leaveType?.allowOverdraw ?? false;
+    if (!policyAllows || !typeAllows) {
+      return {
+        allowed: false,
+        paidDays,
+        overdrawnDays: newOverdrawn,
+        reason: `Insufficient balance (${balance.availableDays} days available, ${requestedDays} requested). Overdrawn leave is not enabled for ${leaveType?.name || 'this leave type'}.`,
+      };
+    }
+
+    const totalProjectedOverdrawn = round2(balance.projectedOverdrawnDays + newOverdrawn);
+    if (totalProjectedOverdrawn > balance.maxOverdrawDays) {
+      return {
+        allowed: false,
+        paidDays,
+        overdrawnDays: newOverdrawn,
+        reason: `Overdrawn limit exceeded: request would result in ${totalProjectedOverdrawn} overdrawn days (policy max: ${balance.maxOverdrawDays} days).`,
+      };
+    }
+  }
+
+  return {
+    allowed: true,
+    paidDays,
+    overdrawnDays: newOverdrawn,
+    reason: null,
+  };
+}
+
+/**
+ * Valid leave status transition rules.
+ */
+export const ALLOWED_LEAVE_TRANSITIONS = {
+  PENDING: ['APPROVED', 'REJECTED', 'CANCELLED'],
+  APPROVED: ['CANCELLED'],
+  REJECTED: [],
+  CANCELLED: [],
+};
+
+export function canTransitionLeaveStatus(fromStatus, toStatus) {
+  return Boolean(ALLOWED_LEAVE_TRANSITIONS[fromStatus]?.includes(toStatus));
+}
+
+/**
+ * Compute monthly payroll payslip breakdown integrating:
+ * - Basic + percentage/fixed earning & deduction components
+ * - Attendance overtime pay (using policy multiplier)
+ * - Unpaid leave (LOP) deduction
+ * - Overdrawn leave deduction
+ */
+export function computePayslipBreakdown({
+  baseSalary,
+  components = [],
+  workingDays,
+  presentDays,
+  paidLeaveDays = 0,
+  unpaidLeaveDays = 0,
+  overdrawnLeaveDays = 0,
+  overtimeMinutes = 0,
+  workHoursPerDay = 8,
+  overtimeRateMultiplier = 1.5,
+}) {
+  const safeBase = Number(baseSalary || 0);
+  const safeWorkingDays = Math.max(1, Number(workingDays || 22));
+  const dailyRate = safeBase / safeWorkingDays;
+  const hourlyRate = dailyRate / Math.max(1, Number(workHoursPerDay || 8));
+
+  const earningsBreakdown = [
+    { name: 'Basic Salary', code: 'BASIC', amount: round2(safeBase) },
+  ];
+  const deductionsBreakdown = [];
+
+  let grossEarnings = safeBase;
+  let totalDeductions = 0;
+
+  for (const item of components) {
+    const comp = item.component || item;
+    const val = Number(item.value ?? comp.defaultValue ?? 0);
+    const amount = round2(
+      comp.calculationType === 'PERCENT_OF_BASIC' ? (safeBase * val) / 100 : val
+    );
+
+    if (comp.type === 'EARNING') {
+      earningsBreakdown.push({ name: comp.name, code: comp.code, amount });
+      grossEarnings += amount;
+    } else {
+      deductionsBreakdown.push({ name: comp.name, code: comp.code, amount });
+      totalDeductions += amount;
+    }
+  }
+
+  const overtimePay =
+    overtimeMinutes > 0
+      ? round2((overtimeMinutes / 60) * hourlyRate * Number(overtimeRateMultiplier || 1.5))
+      : 0;
+  if (overtimePay > 0) {
+    earningsBreakdown.push({ name: 'Overtime Pay', code: 'OT', amount: overtimePay });
+    grossEarnings += overtimePay;
+  }
+
+  const lopDeduction = unpaidLeaveDays > 0 ? round2(unpaidLeaveDays * dailyRate) : 0;
+  if (lopDeduction > 0) {
+    deductionsBreakdown.push({ name: 'Unpaid Leave (LOP)', code: 'LOP', amount: lopDeduction });
+    totalDeductions += lopDeduction;
+  }
+
+  const overdrawnLeaveDeduction =
+    overdrawnLeaveDays > 0 ? round2(overdrawnLeaveDays * dailyRate) : 0;
+  if (overdrawnLeaveDeduction > 0) {
+    deductionsBreakdown.push({
+      name: 'Overdrawn Leave Deduction',
+      code: 'OVERDRAW',
+      amount: overdrawnLeaveDeduction,
+    });
+    totalDeductions += overdrawnLeaveDeduction;
+  }
+
+  grossEarnings = round2(grossEarnings);
+  totalDeductions = round2(totalDeductions);
+  const netPay = round2(Math.max(0, grossEarnings - totalDeductions));
+
+  return {
+    workingDays: round2(workingDays),
+    presentDays: round2(presentDays),
+    paidLeaveDays: round2(paidLeaveDays),
+    unpaidLeaveDays: round2(unpaidLeaveDays),
+    overdrawnLeaveDays: round2(overdrawnLeaveDays),
+    overtimeMinutes: Math.round(overtimeMinutes),
+    baseSalary: round2(safeBase),
+    earningsBreakdown,
+    deductionsBreakdown,
+    grossEarnings,
+    overtimePay,
+    lopDeduction,
+    overdrawnLeaveDeduction,
+    totalDeductions,
+    netPay,
+  };
+}
