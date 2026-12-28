@@ -22,6 +22,9 @@ import auditRoutes from './modules/audit/audit.routes.js';
 
 const app = express();
 
+// Needed behind reverse proxies (Render, Railway, Fly.io, Nginx) for accurate req.ip & rate limiting
+app.set('trust proxy', 1);
+
 app.use(helmet());
 app.use(
   cors({
