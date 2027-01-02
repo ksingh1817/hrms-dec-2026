@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Briefcase, CalendarPlus, Pencil, Plus, UserCheck } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Briefcase, CalendarPlus, ExternalLink, Pencil, Plus, UserCheck } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { formatCurrency, formatDate, getCurrentPeriod, humanize, statusBadgeVariant } from '../lib/format.js';
+import { Pagination } from '../components/Pagination.jsx';
 import {
   Badge,
   Button,
@@ -30,7 +32,13 @@ export function RecruitmentPage() {
 
   const [tab, setTab] = useState('pipeline');
   const [jobs, setJobs] = useState([]);
+  const [jobsMeta, setJobsMeta] = useState(null);
+  const [jobsPage, setJobsPage] = useState(1);
+  const [jobsLimit, setJobsLimit] = useState(12);
   const [candidates, setCandidates] = useState([]);
+  const [candsMeta, setCandsMeta] = useState(null);
+  const [candsPage, setCandsPage] = useState(1);
+  const [candsLimit, setCandsLimit] = useState(20);
   const [departments, setDepartments] = useState([]);
   const [employees, setEmployees] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -86,13 +94,15 @@ export function RecruitmentPage() {
     setLoading(true);
     try {
       const [jRes, cRes, dRes, eRes] = await Promise.all([
-        api.get('/recruitment/jobs'),
-        api.get('/recruitment/candidates'),
+        api.get(`/recruitment/jobs?page=${jobsPage}&limit=${jobsLimit}`),
+        api.get(`/recruitment/candidates?page=${candsPage}&limit=${candsLimit}`),
         api.get('/org/departments'),
-        api.get('/org/employees'),
+        api.get('/org/employees?limit=200'),
       ]);
       setJobs(jRes.data || []);
+      setJobsMeta(jRes.meta || null);
       setCandidates(cRes.data || []);
+      setCandsMeta(cRes.meta || null);
       setDepartments(dRes.data || []);
       setEmployees(eRes.data || []);
       if (jRes.data?.length) {
@@ -103,7 +113,7 @@ export function RecruitmentPage() {
     } finally {
       setLoading(false);
     }
-  }, [toast]);
+  }, [jobsPage, jobsLimit, candsPage, candsLimit, toast]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -258,16 +268,26 @@ export function RecruitmentPage() {
         title="Recruitment & Hiring Pipeline"
         subtitle="Manage job requisitions, schedule interviews with scorecards, issue offers, and convert hires directly into onboarding."
         actions={
-          canManage && (
-            <div className="flex gap-2">
-              <Button variant="secondary" onClick={() => setCandModal(true)}>
-                <Plus className="h-4 w-4" /> Add Candidate
-              </Button>
-              <Button onClick={openCreateJob}>
-                <Briefcase className="h-4 w-4" /> New Job Posting
-              </Button>
-            </div>
-          )
+          <div className="flex flex-wrap gap-2">
+            <Link
+              to="/careers"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              Public Careers <ExternalLink className="h-3.5 w-3.5" />
+            </Link>
+            {canManage && (
+              <>
+                <Button variant="secondary" onClick={() => setCandModal(true)}>
+                  <Plus className="h-4 w-4" /> Add Candidate
+                </Button>
+                <Button onClick={openCreateJob}>
+                  <Briefcase className="h-4 w-4" /> New Job Posting
+                </Button>
+              </>
+            )}
+          </div>
         }
       />
 
@@ -275,8 +295,8 @@ export function RecruitmentPage() {
         active={tab}
         onChange={setTab}
         tabs={[
-          { id: 'pipeline', label: 'Candidate Pipeline', count: candidates.length },
-          { id: 'jobs', label: 'Job Postings', count: jobs.length },
+          { id: 'pipeline', label: 'Candidate Pipeline', count: candsMeta?.total ?? candidates.length },
+          { id: 'jobs', label: 'Job Postings', count: jobsMeta?.total ?? jobs.length },
         ]}
       />
 
@@ -395,10 +415,18 @@ export function RecruitmentPage() {
                   })}
                 </tbody>
               </table>
+              <Pagination
+                meta={candsMeta}
+                loading={loading}
+                label="candidates"
+                onPageChange={setCandsPage}
+                onPageSizeChange={(sz) => { setCandsLimit(sz); setCandsPage(1); }}
+              />
             </div>
           )}
         </Card>
       ) : (
+        <div className="space-y-4">
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {jobs.map((j) => (
             <Card key={j.id} className="p-5 flex flex-col justify-between gap-4">
@@ -430,6 +458,16 @@ export function RecruitmentPage() {
               </div>
             </Card>
           ))}
+        </div>
+        <Card className="overflow-hidden">
+          <Pagination
+            meta={jobsMeta}
+            loading={loading}
+            label="job postings"
+            onPageChange={setJobsPage}
+            onPageSizeChange={(sz) => { setJobsLimit(sz); setJobsPage(1); }}
+          />
+        </Card>
         </div>
       )}
 

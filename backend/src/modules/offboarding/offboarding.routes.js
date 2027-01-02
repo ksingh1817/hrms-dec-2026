@@ -5,8 +5,10 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/AppError.js';
 import { addUtcDays, calculateWorkingDays, getMonthRangeUtc, round2, toUtcDateOnly } from '../../utils/dates.js';
 import { computeLeaveBalance } from '../../utils/domainLogic.js';
-import { getActivePolicy } from '../../utils/policyHelper.js';
+import { ensureActiveEmploymentCycle, getActivePolicy } from '../../utils/policyHelper.js';
+import { buildPaginationMeta, parsePagination } from '../../utils/pagination.js';
 import { recordAuditLog } from '../../utils/audit.js';
+import { queueEmail } from '../../services/emailService.js';
 import { authenticate } from '../../middleware/auth.js';
 import { requirePermission } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
@@ -128,43 +130,54 @@ router.get(
   '/cases',
   requirePermission('offboarding:read'),
   asyncHandler(async (req, res) => {
+    const { page, limit, skip, take } = parsePagination(req.query, 20, 100);
     const where = {};
     if (req.query.status) where.status = String(req.query.status);
-    const cases = await prisma.offboardingCase.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      include: {
-        employee: {
-          select: {
-            id: true,
-            employeeCode: true,
-            firstName: true,
-            lastName: true,
-            email: true,
-            status: true,
-            department: { select: { name: true } },
-            designation: { select: { title: true } },
+    if (req.query.employeeId) where.employeeId = String(req.query.employeeId);
+
+    const [cases, total] = await Promise.all([
+      prisma.offboardingCase.findMany({
+        where,
+        skip,
+        take,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          employee: {
+            select: {
+              id: true,
+              employeeCode: true,
+              firstName: true,
+              lastName: true,
+              email: true,
+              status: true,
+              department: { select: { name: true } },
+              designation: { select: { title: true } },
+            },
+          },
+          employmentCycle: { select: { id: true, cycleNumber: true, status: true, joinDate: true, exitDate: true } },
+          initiatedBy: { select: { id: true, firstName: true, lastName: true } },
+          tasks: {
+            orderBy: { sortOrder: 'asc' },
+            include: {
+              assignedTo: { select: { id: true, firstName: true, lastName: true } },
+              completedBy: { select: { id: true, firstName: true, lastName: true } },
+            },
           },
         },
-        initiatedBy: { select: { id: true, firstName: true, lastName: true } },
-        tasks: {
-          orderBy: { sortOrder: 'asc' },
-          include: {
-            assignedTo: { select: { id: true, firstName: true, lastName: true } },
-            completedBy: { select: { id: true, firstName: true, lastName: true } },
-          },
-        },
-      },
-    });
+      }),
+      prisma.offboardingCase.count({ where }),
+    ]);
 
     const employeeIds = cases.map((c) => c.employeeId);
-    const activeAllocations = await prisma.assetAllocation.findMany({
-      where: {
-        employeeId: { in: employeeIds },
-        status: { in: ['ALLOCATED', 'ACKNOWLEDGED', 'SUBMISSION_PENDING'] },
-      },
-      include: { asset: { select: { id: true, assetTag: true, name: true, status: true } } },
-    });
+    const activeAllocations = employeeIds.length
+      ? await prisma.assetAllocation.findMany({
+          where: {
+            employeeId: { in: employeeIds },
+            status: { in: ['ALLOCATED', 'ACKNOWLEDGED', 'SUBMISSION_PENDING'] },
+          },
+          include: { asset: { select: { id: true, assetTag: true, name: true, status: true } } },
+        })
+      : [];
     const assetsByEmp = activeAllocations.reduce((acc, a) => {
       acc[a.employeeId] = acc[a.employeeId] || [];
       acc[a.employeeId].push(a);
@@ -172,15 +185,15 @@ router.get(
     }, {});
 
     const data = cases.map((c) => {
-      const total = c.tasks.length;
+      const totalTasks = c.tasks.length;
       const done = c.tasks.filter((t) => t.status === 'COMPLETED' || t.status === 'SKIPPED').length;
       return {
         ...c,
         unreturnedAssets: assetsByEmp[c.employeeId] || [],
-        progress: { total, done, percent: total > 0 ? Math.round((done / total) * 100) : 0 },
+        progress: { total: totalTasks, done, percent: totalTasks > 0 ? Math.round((done / totalTasks) * 100) : 0 },
       };
     });
-    res.json({ success: true, data });
+    res.json({ success: true, data, meta: buildPaginationMeta(total, page, limit) });
   })
 );
 
@@ -204,22 +217,36 @@ router.post(
       ? toUtcDateOnly(req.body.lastWorkingDate)
       : addUtcDays(resignationDate, req.body.noticePeriodDays);
 
+    const emp = await prisma.employee.findUnique({ where: { id: req.body.employeeId } });
+    if (!emp || emp.deletedAt) throw AppError.notFound('Employee not found');
+    const activeCase = await prisma.offboardingCase.findFirst({
+      where: {
+        employeeId: emp.id,
+        status: { in: ['INITIATED', 'IN_PROGRESS', 'CLEARANCE_PENDING'] },
+      },
+    });
+    if (activeCase) {
+      throw AppError.conflict('This employee already has an active offboarding case.');
+    }
+
     const settlement = await calculateSettlementPreview(req.body.employeeId);
 
     const template = req.body.templateId
-      ? await prisma.checklistTemplate.findUnique({
-          where: { id: req.body.templateId },
+      ? await prisma.checklistTemplate.findFirst({
+          where: { id: req.body.templateId, deletedAt: null },
           include: { items: { orderBy: { sortOrder: 'asc' } } },
         })
       : await prisma.checklistTemplate.findFirst({
-          where: { type: 'OFFBOARDING', isDefault: true, isActive: true },
+          where: { type: 'OFFBOARDING', isDefault: true, isActive: true, deletedAt: null },
           include: { items: { orderBy: { sortOrder: 'asc' } } },
         });
 
     const created = await prisma.$transaction(async (tx) => {
+      const cycle = await ensureActiveEmploymentCycle(emp, tx);
       const offboardingCase = await tx.offboardingCase.create({
         data: {
           employeeId: req.body.employeeId,
+          employmentCycleId: cycle.id,
           templateId: template?.id || null,
           type: req.body.type,
           reason: req.body.reason,
@@ -263,6 +290,16 @@ router.post(
       entityId: created.id,
       summary: `Initiated ${created.type} offboarding for ${created.employee.firstName} ${created.employee.lastName}.`,
     });
+
+    if (created.employee?.email) {
+      queueEmail({
+        toEmail: created.employee.email,
+        recipientName: created.employee.firstName,
+        templateKey: 'offboarding_initiated',
+        idempotencyKey: `offb-init:${created.id}`,
+        data: { lastWorkingDate: created.lastWorkingDate.toISOString().slice(0, 10) },
+      });
+    }
 
     res.status(201).json({ success: true, data: created });
   })
@@ -346,6 +383,26 @@ router.post(
         where: { id: offCase.employeeId },
         data: { status: finalStatus, exitDate: offCase.lastWorkingDate },
       });
+
+      if (offCase.employmentCycleId) {
+        await tx.employmentCycle.update({
+          where: { id: offCase.employmentCycleId },
+          data: {
+            status: finalStatus,
+            exitDate: offCase.lastWorkingDate,
+            rehireEligible: offCase.rehireEligible,
+          },
+        });
+      } else {
+        await tx.employmentCycle.updateMany({
+          where: { employeeId: offCase.employeeId, status: 'ACTIVE' },
+          data: {
+            status: finalStatus,
+            exitDate: offCase.lastWorkingDate,
+            rehireEligible: offCase.rehireEligible,
+          },
+        });
+      }
 
       if (offCase.employee.user) {
         await tx.user.update({

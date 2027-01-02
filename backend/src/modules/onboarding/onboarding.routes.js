@@ -4,7 +4,11 @@ import { prisma } from '../../config/prisma.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/AppError.js';
 import { addUtcDays, toUtcDateOnly } from '../../utils/dates.js';
+import { ensureActiveEmploymentCycle } from '../../utils/policyHelper.js';
+import { buildPaginationMeta, parsePagination } from '../../utils/pagination.js';
+import { buildSoftDeleteWhere, restoreData, softDeleteData } from '../../utils/softDelete.js';
 import { recordAuditLog } from '../../utils/audit.js';
+import { queueEmail } from '../../services/emailService.js';
 import { authenticate } from '../../middleware/auth.js';
 import { hasPermission, requireAnyPermission, requirePermission } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
@@ -51,7 +55,8 @@ router.get(
   '/templates',
   requirePermission('onboarding:read'),
   asyncHandler(async (req, res) => {
-    const where = {};
+    const canManage = hasPermission(req.user, 'onboarding:manage');
+    const where = { ...buildSoftDeleteWhere(req.query, canManage) };
     if (req.query.type) where.type = String(req.query.type);
     const templates = await prisma.checklistTemplate.findMany({
       where,
@@ -88,8 +93,37 @@ router.delete(
   '/templates/:id',
   requirePermission('onboarding:manage'),
   asyncHandler(async (req, res) => {
-    await prisma.checklistTemplate.delete({ where: { id: req.params.id } });
-    res.json({ success: true, message: 'Template deleted' });
+    const tpl = await prisma.checklistTemplate.update({
+      where: { id: req.params.id },
+      data: { ...softDeleteData(req.user.id), isActive: false, isDefault: false },
+    });
+    await recordAuditLog({
+      req,
+      action: 'TEMPLATE_ARCHIVED',
+      entityType: 'ChecklistTemplate',
+      entityId: tpl.id,
+      summary: `Archived checklist template "${tpl.name}".`,
+    });
+    res.json({ success: true, message: 'Template archived', data: tpl });
+  })
+);
+
+router.post(
+  '/templates/:id/restore',
+  requirePermission('onboarding:manage'),
+  asyncHandler(async (req, res) => {
+    const tpl = await prisma.checklistTemplate.update({
+      where: { id: req.params.id },
+      data: { ...restoreData(), isActive: true },
+    });
+    await recordAuditLog({
+      req,
+      action: 'TEMPLATE_RESTORED',
+      entityType: 'ChecklistTemplate',
+      entityId: tpl.id,
+      summary: `Restored checklist template "${tpl.name}".`,
+    });
+    res.json({ success: true, message: 'Template restored', data: tpl });
   })
 );
 
@@ -98,54 +132,65 @@ router.get(
   '/plans',
   requireAnyPermission('onboarding:read_own', 'onboarding:read'),
   asyncHandler(async (req, res) => {
+    const { page, limit, skip, take } = parsePagination(req.query, 20, 100);
     const canReadAll = hasPermission(req.user, 'onboarding:read');
     const where = {};
     if (!canReadAll) {
-      if (!req.user.employeeId) return res.json({ success: true, data: [] });
+      if (!req.user.employeeId) {
+        return res.json({ success: true, data: [], meta: buildPaginationMeta(0, page, limit) });
+      }
       where.employeeId = req.user.employeeId;
     }
     if (req.query.status) where.status = String(req.query.status);
-    const plans = await prisma.onboardingPlan.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      include: {
-        employee: {
-          select: {
-            id: true,
-            employeeCode: true,
-            firstName: true,
-            lastName: true,
-            email: true,
-            status: true,
-            department: { select: { name: true } },
-            designation: { select: { title: true } },
+    if (req.query.employeeId && canReadAll) where.employeeId = String(req.query.employeeId);
+
+    const [plans, total] = await Promise.all([
+      prisma.onboardingPlan.findMany({
+        where,
+        skip,
+        take,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          employee: {
+            select: {
+              id: true,
+              employeeCode: true,
+              firstName: true,
+              lastName: true,
+              email: true,
+              status: true,
+              department: { select: { name: true } },
+              designation: { select: { title: true } },
+            },
+          },
+          employmentCycle: { select: { id: true, cycleNumber: true, status: true, joinDate: true } },
+          buddy: { select: { id: true, firstName: true, lastName: true } },
+          template: { select: { id: true, name: true } },
+          tasks: {
+            orderBy: { sortOrder: 'asc' },
+            include: {
+              assignedTo: { select: { id: true, firstName: true, lastName: true } },
+              completedBy: { select: { id: true, firstName: true, lastName: true } },
+            },
           },
         },
-        buddy: { select: { id: true, firstName: true, lastName: true } },
-        template: { select: { id: true, name: true } },
-        tasks: {
-          orderBy: { sortOrder: 'asc' },
-          include: {
-            assignedTo: { select: { id: true, firstName: true, lastName: true } },
-            completedBy: { select: { id: true, firstName: true, lastName: true } },
-          },
-        },
-      },
-    });
+      }),
+      prisma.onboardingPlan.count({ where }),
+    ]);
 
     const data = plans.map((p) => {
-      const total = p.tasks.length;
+      const totalTasks = p.tasks.length;
       const done = p.tasks.filter((t) => t.status === 'COMPLETED' || t.status === 'SKIPPED').length;
       return {
         ...p,
         progress: {
-          total,
+          total: totalTasks,
           done,
-          percent: total > 0 ? Math.round((done / total) * 100) : 0,
+          percent: totalTasks > 0 ? Math.round((done / totalTasks) * 100) : 0,
         },
       };
     });
-    res.json({ success: true, data });
+    res.json({ success: true, data, meta: buildPaginationMeta(total, page, limit) });
   })
 );
 
@@ -175,6 +220,14 @@ router.post(
 
     // Resolve role-based auto-assign map from ChecklistTemplateItem.ownerRole
     const emp = await prisma.employee.findUnique({ where: { id: req.body.employeeId } });
+    if (!emp || emp.deletedAt) throw AppError.notFound('Employee not found');
+    const activeExisting = await prisma.onboardingPlan.findFirst({
+      where: { employeeId: emp.id, status: { in: ['NOT_STARTED', 'IN_PROGRESS'] } },
+    });
+    if (activeExisting) {
+      throw AppError.conflict('This employee already has an active onboarding plan. Complete or cancel it first.');
+    }
+
     const hrUser = await prisma.user.findFirst({
       where: { isActive: true, roles: { some: { role: { slug: 'hr-manager' } } }, employeeId: { not: null } },
       select: { employeeId: true },
@@ -185,30 +238,38 @@ router.post(
       employee: req.body.employeeId,
     };
 
-    const plan = await prisma.onboardingPlan.create({
-      data: {
-        employeeId: req.body.employeeId,
-        templateId: template?.id || null,
-        startDate,
-        targetCompletionDate,
-        buddyId: req.body.buddyId || null,
-        notes: req.body.notes,
-        status: 'IN_PROGRESS',
-        tasks: template
-          ? {
-              create: template.items.map((item) => ({
-                title: item.title,
-                description: item.description,
-                category: item.category,
-                assignedToId: roleOwnerMap[String(item.ownerRole || '').toLowerCase()] || null,
-                dueDate: addUtcDays(startDate, item.dueOffsetDays),
-                isMandatory: item.isMandatory,
-                sortOrder: item.sortOrder,
-              })),
-            }
-          : undefined,
-      },
-      include: { tasks: { orderBy: { sortOrder: 'asc' } }, employee: true },
+    const plan = await prisma.$transaction(async (tx) => {
+      const cycle = await ensureActiveEmploymentCycle(emp, tx);
+      return tx.onboardingPlan.create({
+        data: {
+          employeeId: req.body.employeeId,
+          employmentCycleId: cycle.id,
+          templateId: template?.id || null,
+          startDate,
+          targetCompletionDate,
+          buddyId: req.body.buddyId || null,
+          notes: req.body.notes,
+          status: 'IN_PROGRESS',
+          tasks: template
+            ? {
+                create: template.items.map((item) => ({
+                  title: item.title,
+                  description: item.description,
+                  category: item.category,
+                  assignedToId: roleOwnerMap[String(item.ownerRole || '').toLowerCase()] || null,
+                  dueDate: addUtcDays(startDate, item.dueOffsetDays),
+                  isMandatory: item.isMandatory,
+                  sortOrder: item.sortOrder,
+                })),
+              }
+            : undefined,
+        },
+        include: {
+          tasks: { orderBy: { sortOrder: 'asc' } },
+          employee: true,
+          employmentCycle: { select: { id: true, cycleNumber: true } },
+        },
+      });
     });
 
     await recordAuditLog({
@@ -218,6 +279,16 @@ router.post(
       entityId: plan.id,
       summary: `Started onboarding plan for ${plan.employee.firstName} ${plan.employee.lastName}.`,
     });
+
+    if (plan.employee?.email) {
+      queueEmail({
+        toEmail: plan.employee.email,
+        recipientName: plan.employee.firstName,
+        templateKey: 'onboarding_started',
+        idempotencyKey: `onb-start:${plan.id}`,
+        data: { startDate: req.body.startDate },
+      });
+    }
 
     res.status(201).json({ success: true, data: plan });
   })

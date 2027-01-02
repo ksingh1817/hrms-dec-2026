@@ -20,6 +20,10 @@ import {
 } from '../components/ui.jsx';
 
 const TIMEZONES = ['UTC', 'Asia/Kolkata', 'America/New_York', 'America/Chicago', 'America/Los_Angeles', 'Europe/London', 'Europe/Berlin', 'Asia/Dubai', 'Asia/Singapore', 'Australia/Sydney'];
+const MONTHS = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
 
 export function PoliciesPage() {
   const { hasPermission, refreshPolicy } = useAuth();
@@ -29,6 +33,8 @@ export function PoliciesPage() {
 
   const [policy, setPolicy] = useState(null);
   const [holidays, setHolidays] = useState([]);
+  const [optionalHolidays, setOptionalHolidays] = useState([]);
+  const [payrollWindow, setPayrollWindow] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [holidayModal, setHolidayModal] = useState(false);
@@ -45,12 +51,16 @@ export function PoliciesPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [pRes, hRes] = await Promise.all([
+      const [pRes, hRes, optRes, winRes] = await Promise.all([
         api.get('/policies/active'),
         api.get('/policies/holidays'),
+        api.get('/policies/holidays/optional'),
+        api.get('/policies/payroll-window'),
       ]);
       setPolicy(pRes.data);
       setHolidays(hRes.data || []);
+      setOptionalHolidays(optRes.data || []);
+      setPayrollWindow(winRes.data || null);
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -85,10 +95,14 @@ export function PoliciesPage() {
         workHoursPerDay: Number(policy.workHoursPerDay),
         halfDayHours: Number(policy.halfDayHours),
         defaultGraceMinutes: Number(policy.defaultGraceMinutes),
+        lateMarkThresholdMinutes: Number(policy.lateMarkThresholdMinutes ?? policy.defaultGraceMinutes),
         earlyExitThresholdMinutes: Number(policy.earlyExitThresholdMinutes),
+        leaveYearStartMonth: Number(policy.leaveYearStartMonth || 1),
         overtimeEnabled: Boolean(policy.overtimeEnabled),
         overtimeMinMinutes: Number(policy.overtimeMinMinutes),
         overtimeRateMultiplier: Number(policy.overtimeRateMultiplier),
+        overtimeWeekendMultiplier: Number(policy.overtimeWeekendMultiplier ?? 2.0),
+        overtimeRequireHrApproval: Boolean(policy.overtimeRequireHrApproval),
         allowOverdrawnLeaves: Boolean(policy.allowOverdrawnLeaves),
         maxOverdrawnDays: Number(policy.maxOverdrawnDays),
         autoCarryForward: Boolean(policy.autoCarryForward),
@@ -103,6 +117,21 @@ export function PoliciesPage() {
       toast.error(err.message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const toggleOptionalHoliday = async (holiday) => {
+    try {
+      if (holiday.optedIn) {
+        await api.del(`/policies/holidays/${holiday.id}/opt-in`);
+        toast.success(`Opted out of ${holiday.name}`);
+      } else {
+        await api.post(`/policies/holidays/${holiday.id}/opt-in`);
+        toast.success(`Opted into ${holiday.name}`);
+      }
+      await load();
+    } catch (err) {
+      toast.error(err.message);
     }
   };
 
@@ -264,6 +293,25 @@ export function PoliciesPage() {
                   onChange={(e) => setPolicy({ ...policy, defaultGraceMinutes: e.target.value })}
                 />
               </Field>
+              <Field label="Late Mark Threshold (mins)" hint="Minutes late before marking status LATE">
+                <Input
+                  type="number"
+                  disabled={!canManage}
+                  value={policy.lateMarkThresholdMinutes ?? policy.defaultGraceMinutes}
+                  onChange={(e) => setPolicy({ ...policy, lateMarkThresholdMinutes: e.target.value })}
+                />
+              </Field>
+              <Field label="Leave Year Starts In" hint="Drives fiscal quota & balance year calculations">
+                <Select
+                  disabled={!canManage}
+                  value={policy.leaveYearStartMonth || 1}
+                  onChange={(e) => setPolicy({ ...policy, leaveYearStartMonth: Number(e.target.value) })}
+                >
+                  {MONTHS.map((m, idx) => (
+                    <option key={m} value={idx + 1}>{m}</option>
+                  ))}
+                </Select>
+              </Field>
               <Field label="Early Exit Grace (minutes)">
                 <Input
                   type="number"
@@ -289,6 +337,15 @@ export function PoliciesPage() {
                   onChange={(e) => setPolicy({ ...policy, overtimeMinMinutes: e.target.value })}
                 />
               </Field>
+              <Field label="Weekend / Holiday OT Multiplier">
+                <Input
+                  type="number"
+                  step="0.1"
+                  disabled={!canManage}
+                  value={policy.overtimeWeekendMultiplier ?? 2.0}
+                  onChange={(e) => setPolicy({ ...policy, overtimeWeekendMultiplier: e.target.value })}
+                />
+              </Field>
               <Field label="Max Overdrawn Leave Days">
                 <Input
                   type="number"
@@ -298,7 +355,14 @@ export function PoliciesPage() {
                   onChange={(e) => setPolicy({ ...policy, maxOverdrawnDays: e.target.value })}
                 />
               </Field>
-              <Field label="Payroll Cutoff / Pay Day">
+              <Field
+                label="Payroll Cutoff / Pay Day"
+                hint={
+                  payrollWindow
+                    ? `Current cycle cutoff: ${formatDate(payrollWindow.cutoffDate)} · Pay day: ${formatDate(payrollWindow.payDate)}`
+                    : undefined
+                }
+              >
                 <div className="grid grid-cols-2 gap-2">
                   <Input
                     type="number"
@@ -322,6 +386,7 @@ export function PoliciesPage() {
               <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100">
                 {[
                   { key: 'overtimeEnabled', label: 'Enable Overtime Pay' },
+                  { key: 'overtimeRequireHrApproval', label: 'Require HR Approval for OT' },
                   { key: 'allowOverdrawnLeaves', label: 'Allow Overdrawn Leaves' },
                   { key: 'autoCarryForward', label: 'Auto Carry-Forward' },
                 ].map((toggle) => (
@@ -342,7 +407,32 @@ export function PoliciesPage() {
         </div>
 
         {/* Public Holidays Calendar */}
-        <div className="lg:col-span-5">
+        <div className="lg:col-span-5 space-y-5">
+          {optionalHolidays.length > 0 && (
+            <Card>
+              <CardHeader
+                title="Optional / Floating Holidays"
+                subtitle="Select the optional holidays you wish to observe this year"
+              />
+              <div className="divide-y divide-slate-100">
+                {optionalHolidays.map((h) => (
+                  <div key={h.id} className="px-5 py-3 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-medium text-slate-900">{h.name}</p>
+                      <p className="text-xs text-slate-500">{formatDate(h.date)}</p>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant={h.optedIn ? 'secondary' : 'primary'}
+                      onClick={() => toggleOptionalHoliday(h)}
+                    >
+                      {h.optedIn ? 'Opted In (Remove)' : 'Opt In'}
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
           <Card>
             <CardHeader
               title="Public Holidays Calendar"

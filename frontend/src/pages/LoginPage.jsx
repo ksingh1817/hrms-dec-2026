@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { CalendarDays, Clock3, ShieldCheck, Users } from 'lucide-react';
 import { useAuth } from '../lib/auth.jsx';
 import { Button, Field, Input, useToast } from '../components/ui.jsx';
@@ -135,6 +135,11 @@ export function LoginPage() {
                 Sign in to Workspace
               </Button>
             </form>
+            <div className="mt-5 pt-4 border-t border-slate-100 text-center">
+              <Link to="/careers" className="text-xs font-medium text-teal-700 hover:underline">
+                Looking for a job? View Open Positions →
+              </Link>
+            </div>
           </div>
 
           {SHOW_DEMO_ACCOUNTS && (

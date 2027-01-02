@@ -13,6 +13,7 @@ import {
   verifyRefreshToken,
 } from '../../utils/jwt.js';
 import { recordAuditLog } from '../../utils/audit.js';
+import { logAuthEvent } from '../../config/logger.js';
 import { authenticate, invalidateAuthCache } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
 
@@ -135,6 +136,7 @@ router.post(
       entityId: user.id,
       summary: `${user.email} signed in.`,
     });
+    logAuthEvent('login_success', { userId: user.id });
 
     res.json({
       success: true,
@@ -180,6 +182,7 @@ router.post(
         entityId: stored.userId,
         summary: 'Detected revoked refresh token replay; revoked all active sessions.',
       });
+      logAuthEvent('refresh_reuse_detected', { userId: stored.userId }, 'warn');
       throw AppError.unauthorized('Refresh token reuse detected. All sessions have been revoked.');
     }
 
@@ -273,6 +276,7 @@ router.post(
       entityId: req.user.id,
       summary: `${req.user.email} revoked all active sessions.`,
     });
+    logAuthEvent('logout_all', { userId: req.user.id });
     res.json({ success: true, message: 'All active sessions revoked' });
   })
 );
@@ -318,6 +322,7 @@ router.post(
       entityId: user.id,
       summary: `${user.email} changed their password and revoked existing refresh tokens.`,
     });
+    logAuthEvent('password_changed', { userId: user.id });
 
     res.json({ success: true, message: 'Password updated successfully. Please sign in again on other devices.' });
   })

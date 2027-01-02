@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Check, DollarSign, Download, FileText, Play, Plus, Trash2 } from 'lucide-react';
-import { api } from '../lib/api.js';
+import { api, downloadAuthenticatedFile } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
-import { formatCurrency, getCurrentPeriod, MONTHS, statusBadgeVariant } from '../lib/format.js';
+import { formatCurrency, formatDate, getCurrentPeriod, MONTHS, statusBadgeVariant } from '../lib/format.js';
+import { Pagination } from '../components/Pagination.jsx';
 import {
   Badge,
   Button,
@@ -29,6 +30,10 @@ export function PayrollPage() {
 
   const [tab, setTab] = useState(canReadAll ? 'runs' : 'payslips');
   const [runs, setRuns] = useState([]);
+  const [runsMeta, setRunsMeta] = useState(null);
+  const [runsPage, setRunsPage] = useState(1);
+  const [runsLimit, setRunsLimit] = useState(20);
+  const [currentWindow, setCurrentWindow] = useState(null);
   const [payslips, setPayslips] = useState([]);
   const [salaries, setSalaries] = useState([]);
   const [components, setComponents] = useState([]);
@@ -87,11 +92,15 @@ export function PayrollPage() {
     try {
       const reqs = [api.get(`/payroll/payslips${canReadAll ? '' : '?scope=me'}`)];
       if (canReadAll) {
-        reqs.push(api.get('/payroll/runs'), api.get('/payroll/salaries'), api.get('/payroll/components'), api.get('/org/employees'));
+        reqs.push(api.get(`/payroll/runs?page=${runsPage}&limit=${runsLimit}`), api.get('/payroll/salaries'), api.get('/payroll/components'), api.get('/org/employees?limit=200'));
       }
       const [psRes, rRes, sRes, cRes, eRes] = await Promise.all(reqs);
       setPayslips(psRes.data || []);
-      if (rRes) setRuns(rRes.data || []);
+      if (rRes) {
+        setRuns(rRes.data || []);
+        setRunsMeta(rRes.meta || null);
+        setCurrentWindow(rRes.currentWindow || null);
+      }
       if (sRes) setSalaries(sRes.data || []);
       if (cRes) setComponents(cRes.data || []);
       if (eRes) setEmployees(eRes.data || []);
@@ -100,7 +109,7 @@ export function PayrollPage() {
     } finally {
       setLoading(false);
     }
-  }, [canReadAll, toast]);
+  }, [canReadAll, runsPage, runsLimit, toast]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -180,11 +189,22 @@ export function PayrollPage() {
         }
       />
 
+      {canReadAll && currentWindow && (
+        <div className="rounded-xl border border-teal-200 bg-teal-50/70 px-4 py-2.5 text-xs text-teal-900 flex flex-wrap items-center gap-4">
+          <span>
+            <strong>Policy Schedule:</strong> Cutoff day {currentWindow.cutoffDay} ({formatDate(currentWindow.cutoffDate)})
+          </span>
+          <span>
+            <strong>Scheduled Pay Date:</strong> {formatDate(currentWindow.payDate)}
+          </span>
+        </div>
+      )}
+
       <Tabs
         active={tab}
         onChange={setTab}
         tabs={[
-          ...(canReadAll ? [{ id: 'runs', label: 'Payroll Runs', count: runs.length }] : []),
+          ...(canReadAll ? [{ id: 'runs', label: 'Payroll Runs', count: runsMeta?.total ?? runs.length }] : []),
           { id: 'payslips', label: 'Payslips', count: payslips.length },
           ...(canReadAll ? [{ id: 'salaries', label: 'Employee Compensation', count: salaries.length }] : []),
           ...(canReadAll ? [{ id: 'components', label: 'Salary Components', count: components.length }] : []),
@@ -244,6 +264,13 @@ export function PayrollPage() {
                 ))}
               </tbody>
             </table>
+            <Pagination
+              meta={runsMeta}
+              loading={loading}
+              label="payroll runs"
+              onPageChange={setRunsPage}
+              onPageSizeChange={(sz) => { setRunsLimit(sz); setRunsPage(1); }}
+            />
             </div>
           )}
         </Card>
@@ -281,14 +308,38 @@ export function PayrollPage() {
                     </td>
                     <td className="px-4 py-3 font-semibold text-slate-900">{formatCurrency(ps.netPay, currency)}</td>
                     <td className="px-4 py-3 text-right">
-                      <Button size="xs" variant="ghost" onClick={() => setSelectedSlip(ps)}>
-                        <FileText className="h-3.5 w-3.5" /> View
-                      </Button>
+                      <div className="inline-flex items-center gap-1">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          aria-label={`Download ${ps.payslipNumber} PDF`}
+                          onClick={async () => {
+                            try {
+                              await downloadAuthenticatedFile(`/documents/payslips/${ps.id}/pdf`, `${ps.payslipNumber}.pdf`);
+                              toast.success(`Downloaded ${ps.payslipNumber}.pdf`);
+                            } catch (err) {
+                              toast.error(err.message);
+                            }
+                          }}
+                        >
+                          <Download className="h-3.5 w-3.5 text-teal-700" /> PDF
+                        </Button>
+                        <Button size="xs" variant="ghost" onClick={() => setSelectedSlip(ps)}>
+                          <FileText className="h-3.5 w-3.5" /> View
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
+            <Pagination
+              meta={runsMeta}
+              loading={loading}
+              label="payroll runs"
+              onPageChange={setRunsPage}
+              onPageSizeChange={(sz) => { setRunsLimit(sz); setRunsPage(1); }}
+            />
             </div>
           )}
         </Card>

@@ -4,6 +4,7 @@ import { CheckCircle2, Circle, FileEdit, Laptop, Plus, ShieldOff, UserMinus } fr
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { formatCurrency, formatDate, getCurrentPeriod, humanize, statusBadgeVariant } from '../lib/format.js';
+import { Pagination } from '../components/Pagination.jsx';
 import {
   Avatar,
   Badge,
@@ -28,6 +29,9 @@ export function OffboardingPage() {
   const toast = useToast();
 
   const [cases, setCases] = useState([]);
+  const [casesMeta, setCasesMeta] = useState(null);
+  const [casesPage, setCasesPage] = useState(1);
+  const [casesLimit, setCasesLimit] = useState(10);
   const [employees, setEmployees] = useState([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
@@ -47,17 +51,18 @@ export function OffboardingPage() {
     setLoading(true);
     try {
       const [cRes, eRes] = await Promise.all([
-        api.get('/offboarding/cases'),
-        api.get('/org/employees'),
+        api.get(`/offboarding/cases?page=${casesPage}&limit=${casesLimit}`),
+        api.get('/org/employees?limit=200'),
       ]);
       setCases(cRes.data || []);
+      setCasesMeta(cRes.meta || null);
       setEmployees(eRes.data || []);
     } catch (err) {
       toast.error(err.message);
     } finally {
       setLoading(false);
     }
-  }, [toast]);
+  }, [casesPage, casesLimit, toast]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -154,6 +159,7 @@ export function OffboardingPage() {
                     <div className="flex flex-wrap items-center gap-3">
                       <Avatar name={`${c.employee.firstName} ${c.employee.lastName}`} size="sm" />
                       <span>{c.employee.firstName} {c.employee.lastName}</span>
+                      {c.employmentCycle && <Badge variant="neutral">Cycle #{c.employmentCycle.cycleNumber}</Badge>}
                       <Badge variant={statusBadgeVariant(c.status)}>{humanize(c.status)}</Badge>
                       <Badge variant="neutral">{humanize(c.type)}</Badge>
                       {unreturned.length > 0 && c.status !== 'COMPLETED' && (
@@ -258,6 +264,15 @@ export function OffboardingPage() {
               </Card>
             );
           })}
+          <Card className="overflow-hidden">
+            <Pagination
+              meta={casesMeta}
+              loading={loading}
+              label="offboarding cases"
+              onPageChange={setCasesPage}
+              onPageSizeChange={(sz) => { setCasesLimit(sz); setCasesPage(1); }}
+            />
+          </Card>
         </div>
       )}
 
@@ -278,7 +293,7 @@ export function OffboardingPage() {
             <Select value={form.employeeId} onChange={(e) => setForm({ ...form, employeeId: e.target.value })} required>
               <option value="">Select employee</option>
               {employees
-                .filter((e) => e.status === 'ACTIVE' && !cases.some((c) => c.employeeId === e.id))
+                .filter((e) => e.status === 'ACTIVE' && !cases.some((c) => c.employeeId === e.id && !['COMPLETED', 'CANCELLED'].includes(c.status)))
                 .map((e) => <option key={e.id} value={e.id}>{e.firstName} {e.lastName} ({e.employeeCode})</option>)}
             </Select>
           </Field>

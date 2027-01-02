@@ -12,6 +12,7 @@ import {
   MONTHS,
   statusBadgeVariant,
 } from '../lib/format.js';
+import { Pagination } from '../components/Pagination.jsx';
 import {
   Badge,
   Button,
@@ -42,6 +43,9 @@ export function AttendancePage() {
   const [year, setYear] = useState(cur.year);
   const [todayData, setTodayData] = useState(null);
   const [recordsData, setRecordsData] = useState({ records: [], summary: {} });
+  const [recordsMeta, setRecordsMeta] = useState(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(30);
   const [regs, setRegs] = useState([]);
   const [wfh, setWfh] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -70,13 +74,14 @@ export function AttendancePage() {
     try {
       const reqs = [
         api.get('/attendance/today'),
-        api.get(`/attendance/records?year=${year}&month=${month}&scope=${scope}`),
+        api.get(`/attendance/records?year=${year}&month=${month}&scope=${scope}&page=${page}&limit=${pageSize}`),
         api.get('/attendance/regularizations'),
       ];
-      if (canManage) reqs.push(api.get('/org/employees'));
+      if (canManage) reqs.push(api.get('/org/employees?limit=200'));
       const [tRes, rRes, regRes, eRes] = await Promise.all(reqs);
       setTodayData(tRes.data);
       setRecordsData(rRes.data);
+      setRecordsMeta(rRes.meta || null);
       setRegs(regRes.data || []);
       if (eRes) setEmployees(eRes.data || []);
     } catch (err) {
@@ -84,7 +89,7 @@ export function AttendancePage() {
     } finally {
       setLoading(false);
     }
-  }, [year, month, scope, canManage, toast]);
+  }, [year, month, scope, page, pageSize, canManage, toast]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -248,14 +253,14 @@ export function AttendancePage() {
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
-              <Select className="w-36" value={month} onChange={(e) => setMonth(Number(e.target.value))}>
+              <Select className="w-36" value={month} onChange={(e) => { setMonth(Number(e.target.value)); setPage(1); }}>
                 {MONTHS.map((m, i) => <option key={m} value={i + 1}>{m}</option>)}
               </Select>
-              <Select className="w-24" value={year} onChange={(e) => setYear(Number(e.target.value))}>
+              <Select className="w-24" value={year} onChange={(e) => { setYear(Number(e.target.value)); setPage(1); }}>
                 {[2025, 2026, 2027].map((y) => <option key={y} value={y}>{y}</option>)}
               </Select>
               {canReadAll && (
-                <Select className="w-36" value={scope} onChange={(e) => setScope(e.target.value)}>
+                <Select className="w-36" value={scope} onChange={(e) => { setScope(e.target.value); setPage(1); }}>
                   <option value="all">All Employees</option>
                   <option value="me">My Attendance</option>
                 </Select>
@@ -318,6 +323,13 @@ export function AttendancePage() {
                     ))}
                   </tbody>
                 </table>
+                <Pagination
+                  meta={recordsMeta}
+                  loading={loading}
+                  label="attendance records"
+                  onPageChange={setPage}
+                  onPageSizeChange={(sz) => { setPageSize(sz); setPage(1); }}
+                />
               </div>
             )}
           </Card>

@@ -3,6 +3,7 @@ import { AlertTriangle, Ban, CalendarOff, Check, History, Pencil, Plus, RefreshC
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { formatDate, formatDateTime, formatWeekendLabel, getCurrentPeriod, humanize, statusBadgeVariant } from '../lib/format.js';
+import { Pagination } from '../components/Pagination.jsx';
 import {
   Badge,
   Button,
@@ -32,6 +33,9 @@ export function LeavesPage() {
   const [year, setYear] = useState(currentPeriod.year);
   const [balancesData, setBalancesData] = useState({ balances: [], policy: null });
   const [requests, setRequests] = useState([]);
+  const [reqMeta, setReqMeta] = useState(null);
+  const [reqPage, setReqPage] = useState(1);
+  const [reqLimit, setReqLimit] = useState(20);
   const [quotas, setQuotas] = useState([]);
   const [leaveTypes, setLeaveTypes] = useState([]);
   const [statusFilter, setStatusFilter] = useState('');
@@ -69,9 +73,11 @@ export function LeavesPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
+      const reqQs = new URLSearchParams({ page: String(reqPage), limit: String(reqLimit) });
+      if (statusFilter) reqQs.set('status', statusFilter);
       const reqs = [
         api.get(`/leaves/balances?year=${year}`),
-        api.get(`/leaves/requests${statusFilter ? `?status=${statusFilter}` : ''}`),
+        api.get(`/leaves/requests?${reqQs.toString()}`),
         api.get('/leaves/types'),
       ];
       if (canReadAll) reqs.push(api.get(`/leaves/quotas?year=${year}`));
@@ -79,6 +85,7 @@ export function LeavesPage() {
       const [bRes, rRes, tRes, qRes] = await Promise.all(reqs);
       setBalancesData(bRes.data || { balances: [], policy: null });
       setRequests(rRes.data || []);
+      setReqMeta(rRes.meta || null);
       setLeaveTypes(tRes.data || []);
       if (qRes) setQuotas(qRes.data || []);
       if (tRes.data?.length) {
@@ -89,7 +96,7 @@ export function LeavesPage() {
     } finally {
       setLoading(false);
     }
-  }, [year, statusFilter, canReadAll, toast]);
+  }, [year, statusFilter, reqPage, reqLimit, canReadAll, toast]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -294,7 +301,7 @@ export function LeavesPage() {
               <button
                 key={st || 'ALL'}
                 type="button"
-                onClick={() => setStatusFilter(st)}
+                onClick={() => { setStatusFilter(st); setReqPage(1); }}
                 className={`px-3 py-1.5 rounded-full text-xs font-medium border cursor-pointer ${
                   statusFilter === st
                     ? 'bg-slate-900 text-white border-slate-900'
@@ -384,6 +391,13 @@ export function LeavesPage() {
                     })}
                   </tbody>
                 </table>
+                <Pagination
+                  meta={reqMeta}
+                  loading={loading}
+                  label="leave requests"
+                  onPageChange={setReqPage}
+                  onPageSizeChange={(sz) => { setReqLimit(sz); setReqPage(1); }}
+                />
               </div>
             )}
           </Card>

@@ -128,9 +128,21 @@ export function buildOpenApiSpec(serverUrl = 'http://localhost:5000') {
     paths: {
       // ---------------- Health ----------------
       '/api/health': {
-        get: op('Health', 'API & PostgreSQL health check', {
+        get: op('Health', 'API, PostgreSQL & integration readiness check', {
           publicRoute: true,
-          description: 'Verifies Express service availability and runs `SELECT 1` against PostgreSQL.',
+          description: 'Verifies Express service availability, PostgreSQL latency (`SELECT 1`), uptime, and non-secret integration configuration statuses (email, cloudinary, sentry).',
+        }),
+      },
+      '/api/health/live': {
+        get: op('Health', 'Liveness probe', {
+          publicRoute: true,
+          description: 'Lightweight process liveness probe (no database call). Excluded from verbose request logs.',
+        }),
+      },
+      '/api/health/ready': {
+        get: op('Health', 'Readiness probe', {
+          publicRoute: true,
+          description: 'Full readiness probe verifying PostgreSQL connectivity and latency alongside integration configuration statuses.',
         }),
       },
 
@@ -259,7 +271,13 @@ export function buildOpenApiSpec(serverUrl = 'http://localhost:5000') {
           parameters: [uuidParam()],
           requestBody: jsonBody({ name: { type: 'string' }, code: { type: 'string' }, description: { type: 'string' }, headId: { type: 'string', format: 'uuid', nullable: true } }),
         }),
-        delete: op('Organization', 'Delete empty department', {
+        delete: op('Organization', 'Soft-delete (archive) empty department', {
+          permission: 'departments:manage',
+          parameters: [uuidParam()],
+        }),
+      },
+      '/api/org/departments/{id}/restore': {
+        post: op('Organization', 'Restore archived department', {
           permission: 'departments:manage',
           parameters: [uuidParam()],
         }),
@@ -281,7 +299,13 @@ export function buildOpenApiSpec(serverUrl = 'http://localhost:5000') {
           parameters: [uuidParam()],
           requestBody: jsonBody({ title: { type: 'string' }, code: { type: 'string' }, level: { type: 'integer' }, description: { type: 'string' } }),
         }),
-        delete: op('Organization', 'Delete unused designation', {
+        delete: op('Organization', 'Soft-delete (archive) unused designation', {
+          permission: 'departments:manage',
+          parameters: [uuidParam()],
+        }),
+      },
+      '/api/org/designations/{id}/restore': {
+        post: op('Organization', 'Restore archived designation', {
           permission: 'departments:manage',
           parameters: [uuidParam()],
         }),
@@ -340,11 +364,68 @@ export function buildOpenApiSpec(serverUrl = 'http://localhost:5000') {
             status: { type: 'string', enum: ['PREBOARDING', 'ACTIVE', 'ON_LEAVE', 'NOTICE_PERIOD'] },
           }),
         }),
+        delete: op('Organization', 'Soft-delete (archive) employee preserving historical payroll & lifecycle records', {
+          permission: 'employees:manage',
+          parameters: [uuidParam()],
+        }),
+      },
+      '/api/org/employees/{id}/restore': {
+        post: op('Organization', 'Restore archived employee', {
+          permission: 'employees:manage',
+          parameters: [uuidParam()],
+        }),
+      },
+      '/api/org/employees/{id}/cycles': {
+        get: op('Organization', 'Get historical employment cycles with linked onboarding/offboarding records', {
+          permission: 'employees:read',
+          parameters: [uuidParam()],
+        }),
+      },
+      '/api/org/employees/{id}/rehire': {
+        post: op('Organization', 'Rehire exited/terminated employee into a new employment cycle', {
+          permission: 'employees:manage',
+          parameters: [uuidParam()],
+          created: true,
+          requestBody: jsonBody(
+            {
+              joinDate: { type: 'string', format: 'date' },
+              employmentType: { type: 'string', enum: ['FULL_TIME', 'PART_TIME', 'CONTRACT', 'INTERN'] },
+              status: { type: 'string', enum: ['PREBOARDING', 'ACTIVE'] },
+              createOnboardingPlan: { type: 'boolean' },
+              overrideEligibility: { type: 'boolean' },
+              notes: { type: 'string' },
+            },
+            ['joinDate']
+          ),
+        }),
       },
 
       // ---------------- Policies ----------------
       '/api/policies/active': {
         get: op('Policies', 'Get active default company policy with holidays', { permission: 'policies:read' }),
+      },
+      '/api/policies/payroll-window': {
+        get: op('Policies', 'Compute payroll period, cutoff date & pay date from active policy', {
+          permission: 'policies:read',
+          parameters: [queryParam('month', { type: 'integer' }), queryParam('year', { type: 'integer' })],
+        }),
+      },
+      '/api/policies/holidays/optional': {
+        get: op('Policies', 'List optional/floating holidays and current employee opt-in status', {
+          permission: 'policies:read',
+          parameters: [queryParam('year', { type: 'integer' })],
+        }),
+      },
+      '/api/policies/holidays/{id}/opt-in': {
+        post: op('Policies', 'Opt in to an optional holiday for current employee', {
+          permission: 'policies:read',
+          created: true,
+          parameters: [uuidParam()],
+        }),
+        delete: op('Policies', 'Remove optional holiday opt-in for current employee', {
+          permission: 'policies:read',
+          parameters: [uuidParam()],
+        }),
       },
       '/api/policies': {
         get: op('Policies', 'List all company policies', { permission: 'policies:read' }),
@@ -455,7 +536,13 @@ export function buildOpenApiSpec(serverUrl = 'http://localhost:5000') {
           parameters: [uuidParam()],
           requestBody: jsonBody({ name: { type: 'string' }, startTime: { type: 'string' }, endTime: { type: 'string' }, isOvernight: { type: 'boolean' }, isDefault: { type: 'boolean' } }),
         }),
-        delete: op('Shifts', 'Delete unused shift', {
+        delete: op('Shifts', 'Soft-delete (archive) shift with no active assignments', {
+          permission: 'shifts:manage',
+          parameters: [uuidParam()],
+        }),
+      },
+      '/api/shifts/{id}/restore': {
+        post: op('Shifts', 'Restore archived shift', {
           permission: 'shifts:manage',
           parameters: [uuidParam()],
         }),
@@ -783,7 +870,13 @@ export function buildOpenApiSpec(serverUrl = 'http://localhost:5000') {
         }),
       },
       '/api/onboarding/templates/{id}': {
-        delete: op('Onboarding', 'Delete checklist template', {
+        delete: op('Onboarding', 'Soft-delete (archive) checklist template', {
+          permission: 'onboarding:manage',
+          parameters: [uuidParam()],
+        }),
+      },
+      '/api/onboarding/templates/{id}/restore': {
+        post: op('Onboarding', 'Restore archived checklist template', {
           permission: 'onboarding:manage',
           parameters: [uuidParam()],
         }),
@@ -876,7 +969,13 @@ export function buildOpenApiSpec(serverUrl = 'http://localhost:5000') {
           parameters: [uuidParam()],
           requestBody: jsonBody({ name: { type: 'string' }, requiresSerial: { type: 'boolean' }, description: { type: 'string' } }),
         }),
-        delete: op('Assets', 'Delete empty asset category', {
+        delete: op('Assets', 'Soft-delete (archive) empty asset category', {
+          permission: 'assets:manage',
+          parameters: [uuidParam()],
+        }),
+      },
+      '/api/assets/categories/{id}/restore': {
+        post: op('Assets', 'Restore archived asset category', {
           permission: 'assets:manage',
           parameters: [uuidParam()],
         }),
@@ -901,7 +1000,13 @@ export function buildOpenApiSpec(serverUrl = 'http://localhost:5000') {
           parameters: [uuidParam()],
           requestBody: jsonBody({ name: { type: 'string' }, condition: { type: 'string' }, status: { type: 'string' }, location: { type: 'string' } }),
         }),
-        delete: op('Assets', 'Delete asset with no custody history', {
+        delete: op('Assets', 'Soft-delete (archive) asset preserving custody history', {
+          permission: 'assets:manage',
+          parameters: [uuidParam()],
+        }),
+      },
+      '/api/assets/{id}/restore': {
+        post: op('Assets', 'Restore archived asset to AVAILABLE', {
           permission: 'assets:manage',
           parameters: [uuidParam()],
         }),
@@ -1022,6 +1127,250 @@ export function buildOpenApiSpec(serverUrl = 'http://localhost:5000') {
             queryParam('page', { type: 'integer' }),
             queryParam('limit', { type: 'integer' }),
           ],
+        }),
+      },
+
+      // ---------------- Notifications (Email-only / Nodemailer) ----------------
+      '/api/notifications/status': {
+        get: op('Notifications', 'Check SMTP email configuration status (non-secret)', {
+          permission: 'roles:read | audit:read | roles:manage',
+        }),
+      },
+      '/api/notifications/emails': {
+        get: op('Notifications', 'List paginated email delivery logs', {
+          permission: 'audit:read | roles:manage',
+          parameters: [
+            queryParam('page', { type: 'integer' }),
+            queryParam('limit', { type: 'integer' }),
+            queryParam('status', { type: 'string', enum: ['PENDING', 'SENT', 'FAILED', 'SKIPPED'] }),
+            queryParam('templateKey', { type: 'string' }),
+            queryParam('search', { type: 'string' }),
+          ],
+        }),
+      },
+      '/api/notifications/emails/{id}/retry': {
+        post: op('Notifications', 'Retry a failed or skipped email delivery log', {
+          permission: 'roles:manage',
+          parameters: [uuidParam()],
+        }),
+      },
+      '/api/notifications/emails/retry-failed': {
+        post: op('Notifications', 'Bulk-retry failed and skipped emails', {
+          permission: 'roles:manage',
+        }),
+      },
+      '/api/notifications/test': {
+        post: op('Notifications', 'Send a test SMTP email to verify configuration', {
+          permission: 'roles:manage',
+          requestBody: jsonBody({ toEmail: { type: 'string', format: 'email' } }),
+        }),
+      },
+
+      // ---------------- Overtime Approval Workflow ----------------
+      '/api/overtime/requests': {
+        get: op('Overtime', 'List paginated overtime requests with summary totals', {
+          permission: 'attendance:read_own | attendance:read_team | attendance:read_all | payroll:read_all',
+          parameters: [
+            queryParam('scope', { type: 'string', enum: ['me'] }),
+            queryParam('status', { type: 'string', enum: ['PENDING', 'MANAGER_APPROVED', 'APPROVED', 'REJECTED', 'CANCELLED'] }),
+            queryParam('category', { type: 'string', enum: ['REGULAR', 'WEEKEND', 'HOLIDAY'] }),
+            queryParam('year', { type: 'integer' }),
+            queryParam('month', { type: 'integer' }),
+            queryParam('page', { type: 'integer' }),
+            queryParam('limit', { type: 'integer' }),
+          ],
+        }),
+        post: op('Overtime', 'Submit an overtime request for approval', {
+          permission: 'attendance:clock | attendance:manage',
+          created: true,
+          requestBody: jsonBody(
+            {
+              employeeId: { type: 'string', format: 'uuid' },
+              date: { type: 'string', format: 'date' },
+              overtimeMinutes: { type: 'integer' },
+              category: { type: 'string', enum: ['REGULAR', 'WEEKEND', 'HOLIDAY'] },
+              reason: { type: 'string' },
+            },
+            ['date', 'overtimeMinutes', 'reason']
+          ),
+        }),
+      },
+      '/api/overtime/requests/{id}/review': {
+        post: op('Overtime', 'Manager approval or rejection for pending overtime', {
+          permission: 'attendance:manage | leaves:approve',
+          parameters: [uuidParam()],
+          requestBody: jsonBody(
+            {
+              action: { type: 'string', enum: ['APPROVE', 'REJECT'] },
+              approvedMinutes: { type: 'integer' },
+              comment: { type: 'string' },
+            },
+            ['action']
+          ),
+        }),
+      },
+      '/api/overtime/requests/{id}/hr-review': {
+        post: op('Overtime', 'HR/Payroll final approval, rejection, or authorized exception override', {
+          permission: 'payroll:manage | policies:manage',
+          parameters: [uuidParam()],
+          requestBody: jsonBody(
+            {
+              action: { type: 'string', enum: ['APPROVE', 'REJECT'] },
+              approvedMinutes: { type: 'integer' },
+              comment: { type: 'string' },
+              isExceptionOverride: { type: 'boolean' },
+            },
+            ['action']
+          ),
+        }),
+      },
+      '/api/overtime/requests/{id}/cancel': {
+        post: op('Overtime', 'Cancel a pending or manager-approved overtime request', {
+          permission: 'attendance:clock | attendance:manage',
+          parameters: [uuidParam()],
+        }),
+      },
+
+      // ---------------- Cloud File Storage (Cloudinary) ----------------
+      '/api/files/status': {
+        get: op('Files', 'Check Cloudinary upload readiness, MIME whitelist & size limits', {}),
+      },
+      '/api/files/sign': {
+        post: op('Files', 'Generate signed Cloudinary direct-upload parameters (no API secret exposed)', {
+          requestBody: jsonBody({ category: { type: 'string' } }),
+        }),
+      },
+      '/api/files/upload': {
+        post: op('Files', 'Upload a validated file (multipart/form-data) to Cloudinary and save FileAsset metadata', { created: true }),
+      },
+      '/api/files': {
+        get: op('Files', 'List paginated uploaded file metadata', {
+          parameters: [
+            queryParam('page', { type: 'integer' }),
+            queryParam('limit', { type: 'integer' }),
+            queryParam('category', { type: 'string' }),
+            queryParam('entityType', { type: 'string' }),
+            queryParam('entityId', { type: 'string' }),
+          ],
+        }),
+      },
+      '/api/files/{id}': {
+        delete: op('Files', 'Delete file from Cloudinary & soft-delete metadata', { parameters: [uuidParam()] }),
+      },
+
+      // ---------------- PDF Document Generation ----------------
+      '/api/documents': {
+        get: op('Documents', 'List paginated generated PDF document history', {
+          parameters: [queryParam('page', { type: 'integer' }), queryParam('limit', { type: 'integer' }), queryParam('type', { type: 'string' }), queryParam('employeeId', { type: 'string', format: 'uuid' })],
+        }),
+      },
+      '/api/documents/payslips/{payslipId}/pdf': {
+        get: op('Documents', 'Generate and download branded PDF payslip', {
+          permission: 'payroll:read_own | payroll:read_all',
+          parameters: [uuidParam('payslipId', 'Payslip UUID')],
+        }),
+      },
+      '/api/documents/generate': {
+        post: op('Documents', 'Generate Offer, Experience, Verification, Salary Certificate or Onboarding PDF', {
+          permission: 'employees:manage | payroll:manage | recruitment:manage | payroll:read_own',
+          requestBody: jsonBody({ type: { type: 'string' }, employeeId: { type: 'string', format: 'uuid' }, storeInCloud: { type: 'boolean' } }, ['type', 'employeeId']),
+        }),
+      },
+
+      // ---------------- Finance (Variable Pay, Expenses, Loans, NEFT & India Tax) ----------------
+      '/api/finance/variable-pay': {
+        get: op('Finance', 'List paginated variable pay items', { permission: 'payroll:read_own | payroll:read_all | payroll:manage' }),
+        post: op('Finance', 'Create bonus/incentive/commission/arrears item', { permission: 'payroll:manage', created: true }),
+      },
+      '/api/finance/variable-pay/{id}/review': {
+        post: op('Finance', 'Approve or reject variable pay item', { permission: 'payroll:manage', parameters: [uuidParam()] }),
+      },
+      '/api/finance/variable-pay/{id}': {
+        delete: op('Finance', 'Remove unpaid variable pay item', { permission: 'payroll:manage', parameters: [uuidParam()] }),
+      },
+      '/api/finance/expenses/categories': {
+        get: op('Finance', 'List active expense categories', {}),
+        post: op('Finance', 'Create expense category', { permission: 'payroll:manage | policies:manage', created: true }),
+      },
+      '/api/finance/expenses': {
+        get: op('Finance', 'List paginated expense claims', {}),
+        post: op('Finance', 'Submit expense claim with optional Cloudinary receipt', { created: true }),
+      },
+      '/api/finance/expenses/{id}/review': {
+        post: op('Finance', 'Approve or reject expense claim', { permission: 'payroll:manage | employees:manage', parameters: [uuidParam()] }),
+      },
+      '/api/finance/expenses/{id}/mark-paid': {
+        post: op('Finance', 'Mark approved expense claim reimbursed', { permission: 'payroll:manage', parameters: [uuidParam()] }),
+      },
+      '/api/finance/loans': {
+        get: op('Finance', 'List paginated employee loans & salary advances', {}),
+        post: op('Finance', 'Request employee loan or salary advance', { created: true }),
+      },
+      '/api/finance/loans/{id}/review': {
+        post: op('Finance', 'Approve or reject loan request', { permission: 'payroll:manage', parameters: [uuidParam()] }),
+      },
+      '/api/finance/loans/{id}/early-settle': {
+        post: op('Finance', 'Early-settle remaining active loan balance', { permission: 'payroll:manage', parameters: [uuidParam()] }),
+      },
+      '/api/finance/bank-exports': {
+        get: op('Finance', 'List paginated India NEFT bank export batches', { permission: 'payroll:read_all' }),
+      },
+      '/api/finance/bank-exports/neft': {
+        post: op('Finance', 'Generate RBI/NEFT-compatible disbursement CSV for approved/paid payroll run', { permission: 'payroll:manage' }),
+      },
+      '/api/finance/bank-exports/{id}/reconcile': {
+        patch: op('Finance', 'Update NEFT bank export reconciliation status', { permission: 'payroll:manage', parameters: [uuidParam()] }),
+      },
+      '/api/finance/tax/configs': {
+        get: op('Finance', 'List versioned India statutory tax configs (FY slabs, EPF, ESI, state PT)', { permission: 'payroll:read_own | payroll:read_all | payroll:manage' }),
+        post: op('Finance', 'Create effective-dated India tax configuration', { permission: 'payroll:manage', created: true }),
+      },
+      '/api/finance/tax/configs/{id}': {
+        patch: op('Finance', 'Update India statutory tax configuration', { permission: 'payroll:manage', parameters: [uuidParam()] }),
+      },
+      '/api/finance/tax/profiles': {
+        get: op('Finance', 'List employee India tax regime & exemption declarations', { permission: 'payroll:read_own | payroll:read_all | payroll:manage' }),
+      },
+      '/api/finance/tax/profiles/{employeeId}': {
+        put: op('Finance', 'Upsert employee India tax regime, state, PAN & declarations', {
+          permission: 'payroll:read_own | payroll:manage',
+          parameters: [uuidParam('employeeId', 'Employee UUID')],
+        }),
+      },
+      '/api/finance/tax/preview': {
+        post: op('Finance', 'Simulate India statutory tax, EPF, ESI, PT & TDS breakdown', {}),
+      },
+
+      // ---------------- Public Careers Portal (Unauthenticated) ----------------
+      '/api/careers/config': {
+        get: op('Careers', 'Public careers portal config (company name, upload & CAPTCHA flags)', { publicRoute: true }),
+      },
+      '/api/careers/jobs': {
+        get: op('Careers', 'List paginated OPEN public job postings (safe public DTO only)', {
+          publicRoute: true,
+          parameters: [
+            queryParam('page', { type: 'integer' }),
+            queryParam('limit', { type: 'integer' }),
+            queryParam('search', { type: 'string' }),
+            queryParam('employmentType', { type: 'string', enum: ['FULL_TIME', 'PART_TIME', 'CONTRACT', 'INTERN'] }),
+            queryParam('departmentId', { type: 'string', format: 'uuid' }),
+          ],
+        }),
+      },
+      '/api/careers/jobs/{id}': {
+        get: op('Careers', 'Get single OPEN job posting detail', { publicRoute: true, parameters: [uuidParam()] }),
+      },
+      '/api/careers/jobs/{id}/apply': {
+        post: op('Careers', 'Submit public job application (rate-limited, honeypot, optional Turnstile CAPTCHA & resume upload)', {
+          publicRoute: true,
+          created: true,
+          parameters: [uuidParam()],
+        }),
+      },
+      '/api/careers/track/{token}': {
+        get: op('Careers', 'Track public application status by opaque tracking token', {
+          publicRoute: true,
+          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
         }),
       },
     },

@@ -6,8 +6,10 @@ import { AppError } from '../../utils/AppError.js';
 import { addUtcDays, isValidHttpUrl, toUtcDateOnly } from '../../utils/dates.js';
 import { hashPassword } from '../../utils/password.js';
 import { initializeEmployeeLeaveQuotas } from '../../utils/policyHelper.js';
+import { buildPaginationMeta, parsePagination } from '../../utils/pagination.js';
 import { nextEmployeeCode, nextJobCode } from '../../utils/scoping.js';
 import { recordAuditLog } from '../../utils/audit.js';
+import { queueEmail } from '../../services/emailService.js';
 import { authenticate } from '../../middleware/auth.js';
 import { requirePermission } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
@@ -75,17 +77,34 @@ const offerSchema = z.object({
 router.get(
   '/jobs',
   requirePermission('recruitment:read'),
-  asyncHandler(async (_req, res) => {
-    const jobs = await prisma.jobPosting.findMany({
-      orderBy: { createdAt: 'desc' },
-      include: {
-        department: { select: { id: true, name: true } },
-        designation: { select: { id: true, title: true } },
-        hiringManager: { select: { id: true, firstName: true, lastName: true } },
-        _count: { select: { candidates: true } },
-      },
-    });
-    res.json({ success: true, data: jobs });
+  asyncHandler(async (req, res) => {
+    const { page, limit, skip, take } = parsePagination(req.query, 20, 100);
+    const where = {};
+    if (req.query.status) where.status = String(req.query.status);
+    if (req.query.search) {
+      const s = String(req.query.search).trim();
+      where.OR = [
+        { title: { contains: s, mode: 'insensitive' } },
+        { code: { contains: s, mode: 'insensitive' } },
+        { location: { contains: s, mode: 'insensitive' } },
+      ];
+    }
+    const [jobs, total] = await Promise.all([
+      prisma.jobPosting.findMany({
+        where,
+        skip,
+        take,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          department: { select: { id: true, name: true } },
+          designation: { select: { id: true, title: true } },
+          hiringManager: { select: { id: true, firstName: true, lastName: true } },
+          _count: { select: { candidates: true } },
+        },
+      }),
+      prisma.jobPosting.count({ where }),
+    ]);
+    res.json({ success: true, data: jobs, meta: buildPaginationMeta(total, page, limit) });
   })
 );
 
@@ -130,26 +149,40 @@ router.get(
   '/candidates',
   requirePermission('recruitment:read'),
   asyncHandler(async (req, res) => {
+    const { page, limit, skip, take } = parsePagination(req.query, 20, 100);
     const where = {};
     if (req.query.jobPostingId) where.jobPostingId = String(req.query.jobPostingId);
     if (req.query.stage) where.stage = String(req.query.stage);
+    if (req.query.search) {
+      const s = String(req.query.search).trim();
+      where.OR = [
+        { firstName: { contains: s, mode: 'insensitive' } },
+        { lastName: { contains: s, mode: 'insensitive' } },
+        { email: { contains: s, mode: 'insensitive' } },
+      ];
+    }
 
-    const candidates = await prisma.candidate.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      include: {
-        jobPosting: {
-          select: { id: true, code: true, title: true, departmentId: true, designationId: true, employmentType: true },
+    const [candidates, total] = await Promise.all([
+      prisma.candidate.findMany({
+        where,
+        skip,
+        take,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          jobPosting: {
+            select: { id: true, code: true, title: true, departmentId: true, designationId: true, employmentType: true },
+          },
+          interviews: {
+            orderBy: { scheduledAt: 'desc' },
+            include: { interviewer: { select: { id: true, firstName: true, lastName: true } } },
+          },
+          offer: true,
+          convertedEmployee: { select: { id: true, employeeCode: true, status: true } },
         },
-        interviews: {
-          orderBy: { scheduledAt: 'desc' },
-          include: { interviewer: { select: { id: true, firstName: true, lastName: true } } },
-        },
-        offer: true,
-        convertedEmployee: { select: { id: true, employeeCode: true, status: true } },
-      },
-    });
-    res.json({ success: true, data: candidates });
+      }),
+      prisma.candidate.count({ where }),
+    ]);
+    res.json({ success: true, data: candidates, meta: buildPaginationMeta(total, page, limit) });
   })
 );
 
@@ -197,6 +230,26 @@ router.post(
       where: { id: req.body.candidateId, stage: { in: ['APPLIED', 'SCREENING'] } },
       data: { stage: 'INTERVIEW' },
     });
+    const cand = await prisma.candidate.findUnique({
+      where: { id: req.body.candidateId },
+      select: { firstName: true, email: true, jobPosting: { select: { title: true } } },
+    });
+    if (cand?.email) {
+      queueEmail({
+        toEmail: cand.email,
+        recipientName: cand.firstName,
+        templateKey: 'interview_scheduled',
+        idempotencyKey: `int-sched:${interview.id}`,
+        data: {
+          roundName: interview.roundName,
+          jobTitle: cand.jobPosting?.title || 'Role',
+          scheduledAt: interview.scheduledAt.toISOString(),
+          mode: interview.mode,
+          durationMinutes: interview.durationMinutes,
+          meetingLink: interview.meetingLink || '',
+        },
+      });
+    }
     res.status(201).json({ success: true, data: interview });
   })
 );
@@ -256,6 +309,26 @@ router.post(
       });
       return rec;
     });
+
+    if (req.body.status === 'SENT') {
+      const cand = await prisma.candidate.findUnique({
+        where: { id: req.params.id },
+        select: { firstName: true, email: true, jobPosting: { select: { title: true } } },
+      });
+      if (cand?.email) {
+        queueEmail({
+          toEmail: cand.email,
+          recipientName: cand.firstName,
+          templateKey: 'candidate_offer',
+          idempotencyKey: `offer-sent:${offer.id}:${offer.sentAt?.getTime() || Date.now()}`,
+          data: {
+            jobTitle: cand.jobPosting?.title || 'Role',
+            status: offer.status,
+            startDate: req.body.startDate,
+          },
+        });
+      }
+    }
 
     res.status(201).json({ success: true, data: offer });
   })
@@ -346,14 +419,27 @@ router.post(
         });
       }
 
+      // Create initial employment cycle (#1)
+      const cycle = await tx.employmentCycle.create({
+        data: {
+          employeeId: employee.id,
+          cycleNumber: 1,
+          employmentType: employee.employmentType,
+          joinDate,
+          status: 'ACTIVE',
+          rehireEligible: true,
+        },
+      });
+
       // Create onboarding plan from default template
       const template = await tx.checklistTemplate.findFirst({
-        where: { type: 'ONBOARDING', isDefault: true, isActive: true },
+        where: { type: 'ONBOARDING', isDefault: true, isActive: true, deletedAt: null },
         include: { items: { orderBy: { sortOrder: 'asc' } } },
       });
       const plan = await tx.onboardingPlan.create({
         data: {
           employeeId: employee.id,
+          employmentCycleId: cycle.id,
           templateId: template?.id || null,
           startDate: joinDate,
           targetCompletionDate: addUtcDays(joinDate, 14),

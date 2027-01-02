@@ -4,12 +4,13 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import {
   eachUtcDate,
   formatIsoDate,
+  getLeaveYearForDate,
   getMonthRangeUtc,
   isPublicHoliday,
   isWeekendDay,
   toDateOnlyInTimezone,
 } from '../../utils/dates.js';
-import { getActivePolicy, resolveEmployeeShift } from '../../utils/policyHelper.js';
+import { getActivePolicy, getEmployeeEffectiveHolidays, resolveEmployeeShift } from '../../utils/policyHelper.js';
 import { getAccessibleEmployeeIds } from '../../utils/scoping.js';
 import { authenticate } from '../../middleware/auth.js';
 import { hasPermission, requirePermission } from '../../middleware/rbac.js';
@@ -24,7 +25,7 @@ router.get(
     const policy = await getActivePolicy();
     const tz = policy?.timezone || 'UTC';
     const today = toDateOnlyInTimezone(new Date(), tz);
-    const year = today.getUTCFullYear();
+    const year = getLeaveYearForDate(today, policy?.leaveYearStartMonth || 1);
 
     const canViewAllPayroll = hasPermission(req.user, 'payroll:read_all');
     const canViewAllLeaves = hasPermission(req.user, 'leaves:read_all') || hasPermission(req.user, 'leaves:approve');
@@ -53,9 +54,10 @@ router.get(
       recentLeaves,
       pendingAssetSubmissions,
     ] = await Promise.all([
-      prisma.employee.groupBy({ by: ['status'], _count: { _all: true } }),
+      prisma.employee.groupBy({ by: ['status'], where: { deletedAt: null }, _count: { _all: true } }),
       prisma.department.findMany({
-        select: { id: true, name: true, code: true, _count: { select: { employees: true } } },
+        where: { deletedAt: null },
+        select: { id: true, name: true, code: true, _count: { select: { employees: { where: { deletedAt: null } } } } },
         orderBy: { name: 'asc' },
       }),
       prisma.publicHoliday.findMany({
@@ -251,7 +253,7 @@ router.get(
         });
       }
 
-      const [shiftInfo, emp, records, approvedLeaves] = await Promise.all([
+      const [shiftInfo, emp, records, approvedLeaves, effectiveHolidays] = await Promise.all([
         resolveEmployeeShift(targetId, periodStart),
         prisma.employee.findUnique({ where: { id: targetId }, select: { joinDate: true, exitDate: true } }),
         prisma.attendanceRecord.findMany({
@@ -267,6 +269,7 @@ router.get(
           },
           include: { leaveType: { select: { name: true, color: true, isPaid: true } } },
         }),
+        getEmployeeEffectiveHolidays(targetId, policy, year),
       ]);
 
       const weekendDays = shiftInfo.weekendDaysOverride || policy?.weekendDays || [0, 6];
@@ -277,7 +280,7 @@ router.get(
       const days = allDates.map((d) => {
         const iso = formatIsoDate(d);
         const rec = recByIso.get(iso);
-        const holidayObj = holidays.find((h) => !h.isOptional && isPublicHoliday(d, [h]));
+        const holidayObj = effectiveHolidays.find((h) => !h.isOptional && isPublicHoliday(d, [h]));
         const isWeekend = isWeekendDay(d, weekendDays);
         const leaveObj = approvedLeaves.find((l) => d >= l.startDate && d <= l.endDate);
         const isBeforeJoin = emp?.joinDate && d < emp.joinDate;
@@ -336,7 +339,7 @@ router.get(
     }
 
     // Team / Org daily rollup heatmap
-    const empWhere = { status: { in: ['ACTIVE', 'ON_LEAVE', 'NOTICE_PERIOD'] } };
+    const empWhere = { deletedAt: null, status: { in: ['ACTIVE', 'ON_LEAVE', 'NOTICE_PERIOD'] } };
     if (accessibleIds !== null) empWhere.id = { in: accessibleIds };
 
     const [teamEmployees, teamRecords, teamLeaves] = await Promise.all([

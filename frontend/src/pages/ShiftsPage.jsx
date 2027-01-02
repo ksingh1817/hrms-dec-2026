@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CalendarClock, Moon, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Archive, CalendarClock, Moon, Pencil, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { formatDate, formatWeekendLabel, getCurrentPeriod, WEEKDAYS } from '../lib/format.js';
@@ -70,6 +70,7 @@ export function ShiftsPage() {
   const [assignments, setAssignments] = useState([]);
   const [employees, setEmployees] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [showArchived, setShowArchived] = useState(false);
   const [shiftModal, setShiftModal] = useState(false);
   const [editingShift, setEditingShift] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null); // { type: 'shift'|'assignment', id, label }
@@ -87,9 +88,9 @@ export function ShiftsPage() {
     setLoading(true);
     try {
       const [sRes, aRes, eRes] = await Promise.all([
-        api.get('/shifts'),
+        api.get(`/shifts${showArchived ? '?archived=true' : ''}`),
         api.get('/shifts/assignments'),
-        api.get('/org/employees'),
+        api.get('/org/employees?limit=200'),
       ]);
       setShifts(sRes.data || []);
       setAssignments(aRes.data || []);
@@ -99,7 +100,7 @@ export function ShiftsPage() {
     } finally {
       setLoading(false);
     }
-  }, [toast]);
+  }, [showArchived, toast]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -174,8 +175,13 @@ export function ShiftsPage() {
     if (!deleteTarget) return;
     try {
       if (deleteTarget.type === 'shift') {
-        await api.del(`/shifts/${deleteTarget.id}`);
-        toast.success('Shift deleted');
+        if (deleteTarget.action === 'restore') {
+          await api.post(`/shifts/${deleteTarget.id}/restore`);
+          toast.success('Shift restored');
+        } else {
+          await api.del(`/shifts/${deleteTarget.id}`);
+          toast.success('Shift archived');
+        }
       } else {
         await api.del(`/shifts/assignments/${deleteTarget.id}`);
         toast.success('Assignment removed');
@@ -213,14 +219,27 @@ export function ShiftsPage() {
         }
       />
 
-      <Tabs
-        active={tab}
-        onChange={setTab}
-        tabs={[
-          { id: 'shifts', label: 'Shift Definitions', count: shifts.length },
-          { id: 'roster', label: 'Employee Roster', count: assignments.length },
-        ]}
-      />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Tabs
+          active={tab}
+          onChange={setTab}
+          tabs={[
+            { id: 'shifts', label: 'Shift Definitions', count: shifts.length },
+            { id: 'roster', label: 'Employee Roster', count: assignments.length },
+          ]}
+        />
+        {canManage && tab === 'shifts' && (
+          <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={showArchived}
+              onChange={(e) => setShowArchived(e.target.checked)}
+              className="rounded border-slate-300 text-teal-700"
+            />
+            Show Archived
+          </label>
+        )}
+      </div>
 
       {loading ? (
         <LoadingState />
@@ -273,14 +292,23 @@ export function ShiftsPage() {
                     >
                       <Pencil className="h-3.5 w-3.5" />
                     </button>
-                    {s._count.assignments === 0 && (
+                    {s.deletedAt ? (
                       <button
                         type="button"
-                        aria-label={`Delete ${s.name}`}
-                        onClick={() => setDeleteTarget({ type: 'shift', id: s.id, label: s.name })}
+                        aria-label={`Restore ${s.name}`}
+                        onClick={() => setDeleteTarget({ type: 'shift', id: s.id, label: s.name, action: 'restore' })}
+                        className="text-emerald-600 hover:text-emerald-800 cursor-pointer"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                      </button>
+                    ) : s._count.assignments === 0 && (
+                      <button
+                        type="button"
+                        aria-label={`Archive ${s.name}`}
+                        onClick={() => setDeleteTarget({ type: 'shift', id: s.id, label: s.name, action: 'archive' })}
                         className="text-slate-400 hover:text-rose-600 cursor-pointer"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Archive className="h-3.5 w-3.5" />
                       </button>
                     )}
                   </div>

@@ -151,6 +151,85 @@ enum OffboardingStatus {
   CANCELLED
 }
 
+enum EmploymentCycleStatus {
+  ACTIVE
+  EXITED
+  TERMINATED
+}
+
+enum EmailStatus {
+  PENDING
+  SENT
+  FAILED
+  SKIPPED
+}
+
+enum OvertimeCategory {
+  REGULAR
+  WEEKEND
+  HOLIDAY
+}
+
+enum OvertimeStatus {
+  PENDING
+  MANAGER_APPROVED
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum FileCategory {
+  PROFILE_PHOTO
+  RESUME
+  EMPLOYEE_DOC
+  CANDIDATE_RESUME
+  ONBOARDING_DOC
+  OFFBOARDING_DOC
+  ASSET_PHOTO
+  EXPENSE_RECEIPT
+  GENERATED_PDF
+  ATTACHMENT
+}
+
+enum DocumentType {
+  PAYSLIP
+  OFFER_LETTER
+  EXPERIENCE_LETTER
+  EMPLOYMENT_VERIFICATION
+  SALARY_CERTIFICATE
+  ONBOARDING_SUMMARY
+}
+
+enum VariablePayType {
+  BONUS
+  INCENTIVE
+  COMMISSION
+  ARREARS
+  RETROACTIVE
+  ONE_TIME
+}
+
+enum FinanceApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  PAID
+  CANCELLED
+}
+
+enum LoanStatus {
+  PENDING
+  APPROVED
+  ACTIVE
+  REJECTED
+  CLOSED
+}
+
+enum TaxRegime {
+  NEW
+  OLD
+}
+
 enum SalaryComponentType {
   EARNING
   DEDUCTION
@@ -300,36 +379,42 @@ model RefreshToken {
 // ---------------------------------------------------------------------------
 
 model Department {
-  id          String   @id @default(uuid())
-  name        String   @unique
-  code        String   @unique
+  id          String    @id @default(uuid())
+  name        String    @unique
+  code        String    @unique
   description String?
   headId      String?
-  isActive    Boolean  @default(true)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  isActive    Boolean   @default(true)
+  deletedAt   DateTime?
+  deletedById String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 
   employees  Employee[]          @relation("DepartmentEmployees")
   head       Employee?           @relation("DepartmentHead", fields: [headId], references: [id], onDelete: SetNull)
   jobPosting JobPosting[]
   templates  ChecklistTemplate[]
 
+  @@index([deletedAt])
   @@map("departments")
 }
 
 model Designation {
-  id          String   @id @default(uuid())
-  title       String   @unique
-  code        String   @unique
-  level       Int      @default(1)
+  id          String    @id @default(uuid())
+  title       String    @unique
+  code        String    @unique
+  level       Int       @default(1)
   description String?
-  isActive    Boolean  @default(true)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  isActive    Boolean   @default(true)
+  deletedAt   DateTime?
+  deletedById String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 
   employees  Employee[]
   jobPosting JobPosting[]
 
+  @@index([deletedAt])
   @@map("designations")
 }
 
@@ -357,7 +442,10 @@ model Employee {
   managerId             String?
   bankName              String?
   bankAccountNumber     String?
+  ifscCode              String?
   taxId                 String?
+  deletedAt             DateTime?
+  deletedById           String?
   createdAt             DateTime       @default(now())
   updatedAt             DateTime       @updatedAt
 
@@ -367,38 +455,71 @@ model Employee {
   manager     Employee?    @relation("EmployeeManager", fields: [managerId], references: [id], onDelete: SetNull)
   reports     Employee[]   @relation("EmployeeManager")
 
-  headedDepartments        Department[]               @relation("DepartmentHead")
-  shiftAssignments         ShiftAssignment[]
-  attendanceRecords        AttendanceRecord[]
-  regularizationRequests   AttendanceRegularization[] @relation("RegularizationEmployee")
-  reviewedRegularizations  AttendanceRegularization[] @relation("RegularizationReviewer")
-  leaveQuotas              LeaveQuota[]
-  leaveRequests            LeaveRequest[]             @relation("LeaveEmployee")
-  assignedLeaveApprovals   LeaveRequest[]             @relation("LeaveApprover")
-  reviewedLeaveRequests    LeaveRequest[]             @relation("LeaveReviewer")
-  managedJobs              JobPosting[]               @relation("HiringManager")
-  convertedFromCandidate   Candidate?                 @relation("ConvertedCandidate")
-  interviews               Interview[]                @relation("Interviewer")
-  onboardingPlan           OnboardingPlan?            @relation("OnboardingEmployee")
-  buddyPlans               OnboardingPlan[]           @relation("OnboardingBuddy")
-  assignedOnboardingTasks  OnboardingTask[]           @relation("OnboardingTaskAssignee")
-  completedOnboardingTasks OnboardingTask[]           @relation("OnboardingTaskCompleter")
-  offboardingCase          OffboardingCase?           @relation("OffboardingEmployee")
-  initiatedOffboardings    OffboardingCase[]          @relation("OffboardingInitiator")
-  assignedOffboardingTasks OffboardingTask[]          @relation("OffboardingTaskAssignee")
-  completedOffboardingTasks OffboardingTask[]         @relation("OffboardingTaskCompleter")
-  salaries                 EmployeeSalary[]
-  payslips                 Payslip[]
-  processedPayrollRuns     PayrollRun[]               @relation("PayrollProcessor")
-  approvedPayrollRuns      PayrollRun[]               @relation("PayrollApprover")
-  assetAllocations         AssetAllocation[]          @relation("AssetEmployee")
-  createdAllocations       AssetAllocation[]          @relation("AssetAllocator")
-  receivedAllocations      AssetAllocation[]          @relation("AssetReceiver")
+  headedDepartments         Department[]               @relation("DepartmentHead")
+  employmentCycles          EmploymentCycle[]
+  optionalHolidaySelections OptionalHolidaySelection[]
+  shiftAssignments          ShiftAssignment[]
+  attendanceRecords         AttendanceRecord[]
+  regularizationRequests    AttendanceRegularization[] @relation("RegularizationEmployee")
+  reviewedRegularizations   AttendanceRegularization[] @relation("RegularizationReviewer")
+  leaveQuotas               LeaveQuota[]
+  leaveRequests             LeaveRequest[]             @relation("LeaveEmployee")
+  assignedLeaveApprovals    LeaveRequest[]             @relation("LeaveApprover")
+  reviewedLeaveRequests     LeaveRequest[]             @relation("LeaveReviewer")
+  managedJobs               JobPosting[]               @relation("HiringManager")
+  convertedFromCandidate    Candidate?                 @relation("ConvertedCandidate")
+  interviews                Interview[]                @relation("Interviewer")
+  onboardingPlans           OnboardingPlan[]           @relation("OnboardingEmployee")
+  buddyPlans                OnboardingPlan[]           @relation("OnboardingBuddy")
+  assignedOnboardingTasks   OnboardingTask[]           @relation("OnboardingTaskAssignee")
+  completedOnboardingTasks  OnboardingTask[]           @relation("OnboardingTaskCompleter")
+  offboardingCases          OffboardingCase[]          @relation("OffboardingEmployee")
+  initiatedOffboardings     OffboardingCase[]          @relation("OffboardingInitiator")
+  assignedOffboardingTasks  OffboardingTask[]          @relation("OffboardingTaskAssignee")
+  completedOffboardingTasks OffboardingTask[]          @relation("OffboardingTaskCompleter")
+  salaries                  EmployeeSalary[]
+  payslips                  Payslip[]
+  processedPayrollRuns      PayrollRun[]               @relation("PayrollProcessor")
+  approvedPayrollRuns       PayrollRun[]               @relation("PayrollApprover")
+  assetAllocations          AssetAllocation[]          @relation("AssetEmployee")
+  createdAllocations        AssetAllocation[]          @relation("AssetAllocator")
+  receivedAllocations       AssetAllocation[]          @relation("AssetReceiver")
+  overtimeRequests          OvertimeRequest[]          @relation("OvertimeEmployee")
+  managerReviewedOvertimes  OvertimeRequest[]          @relation("OvertimeManagerReviewer")
+  hrReviewedOvertimes       OvertimeRequest[]          @relation("OvertimeHrReviewer")
+  generatedDocuments        GeneratedDocument[]
+  variablePayItems          VariablePayItem[]
+  expenseClaims             ExpenseClaim[]
+  loans                     EmployeeLoan[]
+  taxProfiles               EmployeeTaxProfile[]
 
   @@index([departmentId])
   @@index([managerId])
   @@index([status])
+  @@index([deletedAt])
   @@map("employees")
+}
+
+model EmploymentCycle {
+  id             String                @id @default(uuid())
+  employeeId     String
+  cycleNumber    Int                   @default(1)
+  employmentType EmploymentType        @default(FULL_TIME)
+  joinDate       DateTime              @db.Date
+  exitDate       DateTime?             @db.Date
+  status         EmploymentCycleStatus @default(ACTIVE)
+  rehireEligible Boolean               @default(true)
+  notes          String?
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+
+  employee         Employee          @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  onboardingPlans  OnboardingPlan[]
+  offboardingCases OffboardingCase[]
+
+  @@unique([employeeId, cycleNumber])
+  @@index([employeeId, status])
+  @@map("employment_cycles")
 }
 
 // ---------------------------------------------------------------------------
@@ -422,6 +543,8 @@ model CompanyPolicy {
   overtimeEnabled                  Boolean  @default(true)
   overtimeMinMinutes               Int      @default(30)
   overtimeRateMultiplier           Float    @default(1.5)
+  overtimeWeekendMultiplier        Float    @default(2.0)
+  overtimeRequireHrApproval        Boolean  @default(false)
   leaveYearStartMonth              Int      @default(1)
   allowOverdrawnLeaves             Boolean  @default(true)
   maxOverdrawnDays                 Float    @default(5)
@@ -450,11 +573,27 @@ model PublicHoliday {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  policy CompanyPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  policy             CompanyPolicy              @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  optionalSelections OptionalHolidaySelection[]
 
   @@unique([policyId, date, name])
   @@index([date])
   @@map("public_holidays")
+}
+
+model OptionalHolidaySelection {
+  id         String   @id @default(uuid())
+  employeeId String
+  holidayId  String
+  year       Int
+  createdAt  DateTime @default(now())
+
+  employee Employee      @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  holiday  PublicHoliday @relation(fields: [holidayId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, holidayId, year])
+  @@index([employeeId, year])
+  @@map("optional_holiday_selections")
 }
 
 // ---------------------------------------------------------------------------
@@ -475,15 +614,18 @@ model Shift {
   halfDayHours          Float    @default(4)
   fullDayHours          Float    @default(8)
   color                 String   @default("#0f766e")
-  isDefault             Boolean  @default(false)
-  isActive              Boolean  @default(true)
+  isDefault             Boolean   @default(false)
+  isActive              Boolean   @default(true)
+  deletedAt             DateTime?
+  deletedById           String?
   description           String?
-  createdAt             DateTime @default(now())
-  updatedAt             DateTime @updatedAt
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
 
   assignments       ShiftAssignment[]
   attendanceRecords AttendanceRecord[]
 
+  @@index([deletedAt])
   @@map("shifts")
 }
 
@@ -532,9 +674,10 @@ model AttendanceRecord {
   createdAt        DateTime         @default(now())
   updatedAt        DateTime         @updatedAt
 
-  employee        Employee                   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  shift           Shift?                     @relation(fields: [shiftId], references: [id], onDelete: SetNull)
-  regularizations AttendanceRegularization[]
+  employee         Employee                   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  shift            Shift?                     @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  regularizations  AttendanceRegularization[]
+  overtimeRequests OvertimeRequest[]
 
   @@unique([employeeId, date])
   @@index([date])
@@ -718,6 +861,7 @@ model Candidate {
   noticePeriodDays    Int?
   notes               String?
   convertedEmployeeId String?        @unique
+  trackingToken       String?        @unique
   createdAt           DateTime       @default(now())
   updatedAt           DateTime       @updatedAt
 
@@ -785,15 +929,18 @@ model ChecklistTemplate {
   departmentId String?
   isDefault    Boolean       @default(false)
   isActive     Boolean       @default(true)
+  deletedAt    DateTime?
+  deletedById  String?
   createdAt    DateTime      @default(now())
   updatedAt    DateTime      @updatedAt
 
-  department      Department?             @relation(fields: [departmentId], references: [id], onDelete: SetNull)
-  items           ChecklistTemplateItem[]
-  onboardingPlans OnboardingPlan[]
+  department       Department?             @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  items            ChecklistTemplateItem[]
+  onboardingPlans  OnboardingPlan[]
   offboardingCases OffboardingCase[]
 
   @@index([type])
+  @@index([deletedAt])
   @@map("checklist_templates")
 }
 
@@ -820,7 +967,8 @@ model ChecklistTemplateItem {
 
 model OnboardingPlan {
   id                   String     @id @default(uuid())
-  employeeId           String     @unique
+  employeeId           String
+  employmentCycleId    String?
   templateId           String?
   startDate            DateTime   @db.Date
   targetCompletionDate DateTime   @db.Date
@@ -831,11 +979,14 @@ model OnboardingPlan {
   createdAt            DateTime   @default(now())
   updatedAt            DateTime   @updatedAt
 
-  employee Employee           @relation("OnboardingEmployee", fields: [employeeId], references: [id], onDelete: Cascade)
-  template ChecklistTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
-  buddy    Employee?          @relation("OnboardingBuddy", fields: [buddyId], references: [id], onDelete: SetNull)
-  tasks    OnboardingTask[]
+  employee        Employee           @relation("OnboardingEmployee", fields: [employeeId], references: [id], onDelete: Cascade)
+  employmentCycle EmploymentCycle?   @relation(fields: [employmentCycleId], references: [id], onDelete: SetNull)
+  template        ChecklistTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  buddy           Employee?          @relation("OnboardingBuddy", fields: [buddyId], references: [id], onDelete: SetNull)
+  tasks           OnboardingTask[]
 
+  @@index([employeeId, status])
+  @@index([employmentCycleId])
   @@map("onboarding_plans")
 }
 
@@ -870,7 +1021,8 @@ model OnboardingTask {
 
 model OffboardingCase {
   id                          String            @id @default(uuid())
-  employeeId                  String            @unique
+  employeeId                  String
+  employmentCycleId           String?
   templateId                  String?
   type                        OffboardingType   @default(RESIGNATION)
   reason                      String
@@ -890,12 +1042,15 @@ model OffboardingCase {
   createdAt                   DateTime          @default(now())
   updatedAt                   DateTime          @updatedAt
 
-  employee    Employee           @relation("OffboardingEmployee", fields: [employeeId], references: [id], onDelete: Cascade)
-  template    ChecklistTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
-  initiatedBy Employee?          @relation("OffboardingInitiator", fields: [initiatedById], references: [id], onDelete: SetNull)
-  tasks       OffboardingTask[]
+  employee        Employee           @relation("OffboardingEmployee", fields: [employeeId], references: [id], onDelete: Cascade)
+  employmentCycle EmploymentCycle?   @relation(fields: [employmentCycleId], references: [id], onDelete: SetNull)
+  template        ChecklistTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  initiatedBy     Employee?          @relation("OffboardingInitiator", fields: [initiatedById], references: [id], onDelete: SetNull)
+  tasks           OffboardingTask[]
 
   @@index([status])
+  @@index([employeeId, status])
+  @@index([employmentCycleId])
   @@map("offboarding_cases")
 }
 
@@ -998,9 +1153,14 @@ model PayrollRun {
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
 
-  processedBy Employee? @relation("PayrollProcessor", fields: [processedById], references: [id], onDelete: SetNull)
-  approvedBy  Employee? @relation("PayrollApprover", fields: [approvedById], references: [id], onDelete: SetNull)
-  payslips    Payslip[]
+  processedBy      Employee?         @relation("PayrollProcessor", fields: [processedById], references: [id], onDelete: SetNull)
+  approvedBy       Employee?         @relation("PayrollApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+  payslips         Payslip[]
+  overtimeRequests OvertimeRequest[]
+  variablePayItems VariablePayItem[]
+  expenseClaims    ExpenseClaim[]
+  loanRepayments   LoanRepayment[]
+  bankExports      BankExportBatch[]
 
   @@unique([month, year])
   @@map("payroll_runs")
@@ -1022,8 +1182,17 @@ model Payslip {
   deductionsBreakdown     Json          @default("[]")
   grossEarnings           Float         @default(0)
   overtimePay             Float         @default(0)
+  variablePayTotal        Float         @default(0)
+  reimbursementTotal      Float         @default(0)
   lopDeduction            Float         @default(0)
   overdrawnLeaveDeduction Float         @default(0)
+  loanDeduction           Float         @default(0)
+  epfEmployee             Float         @default(0)
+  esiEmployee             Float         @default(0)
+  professionalTax         Float         @default(0)
+  tdsDeduction            Float         @default(0)
+  statutoryBreakdown      Json?
+  employerContributions   Json?
   totalDeductions         Float         @default(0)
   netPay                  Float         @default(0)
   status                  PayslipStatus @default(DRAFT)
@@ -1044,18 +1213,21 @@ model Payslip {
 // ---------------------------------------------------------------------------
 
 model AssetCategory {
-  id                 String   @id @default(uuid())
-  name               String   @unique
-  code               String   @unique
+  id                 String    @id @default(uuid())
+  name               String    @unique
+  code               String    @unique
   description        String?
-  requiresSerial     Boolean  @default(true)
+  requiresSerial     Boolean   @default(true)
   depreciationMonths Int?
-  isActive           Boolean  @default(true)
-  createdAt          DateTime @default(now())
-  updatedAt          DateTime @updatedAt
+  isActive           Boolean   @default(true)
+  deletedAt          DateTime?
+  deletedById        String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 
   assets Asset[]
 
+  @@index([deletedAt])
   @@map("asset_categories")
 }
 
@@ -1075,6 +1247,8 @@ model Asset {
   status         AssetStatus    @default(AVAILABLE)
   location       String?        @default("HQ IT Store")
   notes          String?
+  deletedAt      DateTime?
+  deletedById    String?
   createdAt      DateTime       @default(now())
   updatedAt      DateTime       @updatedAt
 
@@ -1083,6 +1257,7 @@ model Asset {
 
   @@index([status])
   @@index([categoryId])
+  @@index([deletedAt])
   @@map("assets")
 }
 
@@ -1140,4 +1315,325 @@ model AuditLog {
   @@index([entityType, entityId])
   @@index([createdAt])
   @@map("audit_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Email Delivery Logs (Sec 10 — Nodemailer SMTP)
+// ---------------------------------------------------------------------------
+
+model EmailDeliveryLog {
+  id                String      @id @default(uuid())
+  idempotencyKey    String?     @unique
+  templateKey       String
+  toEmail           String
+  recipientName     String?
+  subject           String
+  payloadSummary    Json?
+  status            EmailStatus @default(PENDING)
+  attempts          Int         @default(0)
+  maxAttempts       Int         @default(3)
+  providerMessageId String?
+  lastError         String?
+  sentAt            DateTime?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  @@index([status, createdAt])
+  @@index([templateKey])
+  @@map("email_delivery_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Overtime Approval Workflow (Sec 13)
+// ---------------------------------------------------------------------------
+
+model OvertimeRequest {
+  id                  String           @id @default(uuid())
+  requestNumber       String           @unique
+  employeeId          String
+  attendanceRecordId  String?
+  date                DateTime         @db.Date
+  category            OvertimeCategory @default(REGULAR)
+  regularMinutes      Int              @default(0)
+  overtimeMinutes     Int
+  approvedMinutes     Int              @default(0)
+  rateMultiplier      Float            @default(1.5)
+  reason              String?
+  status              OvertimeStatus   @default(PENDING)
+  requiresHrApproval  Boolean          @default(false)
+  isExceptionOverride Boolean          @default(false)
+  managerReviewedById String?
+  managerReviewedAt   DateTime?
+  managerComment      String?
+  hrReviewedById      String?
+  hrReviewedAt        DateTime?
+  hrComment           String?
+  payrollRunId        String?
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+
+  employee          Employee          @relation("OvertimeEmployee", fields: [employeeId], references: [id], onDelete: Cascade)
+  attendanceRecord  AttendanceRecord? @relation(fields: [attendanceRecordId], references: [id], onDelete: SetNull)
+  managerReviewedBy Employee?         @relation("OvertimeManagerReviewer", fields: [managerReviewedById], references: [id], onDelete: SetNull)
+  hrReviewedBy      Employee?         @relation("OvertimeHrReviewer", fields: [hrReviewedById], references: [id], onDelete: SetNull)
+  payrollRun        PayrollRun?       @relation(fields: [payrollRunId], references: [id], onDelete: SetNull)
+
+  @@unique([employeeId, date])
+  @@index([employeeId, status])
+  @@index([date])
+  @@map("overtime_requests")
+}
+
+// ---------------------------------------------------------------------------
+// Cloud File Storage (Sec 8 — Cloudinary)
+// ---------------------------------------------------------------------------
+
+model FileAsset {
+  id           String       @id @default(uuid())
+  publicId     String       @unique
+  resourceType String       @default("raw")
+  format       String?
+  originalName String
+  mimeType     String
+  bytes        Int
+  secureUrl    String
+  category     FileCategory @default(ATTACHMENT)
+  entityType   String
+  entityId     String?
+  uploadedById String?
+  isPublic     Boolean      @default(false)
+  deletedAt    DateTime?
+  createdAt    DateTime     @default(now())
+
+  documents     GeneratedDocument[]
+  expenseClaims ExpenseClaim[]
+
+  @@index([entityType, entityId])
+  @@index([category])
+  @@map("file_assets")
+}
+
+// ---------------------------------------------------------------------------
+// Generated PDF Documents (Sec 15 — PDFKit)
+// ---------------------------------------------------------------------------
+
+model GeneratedDocument {
+  id                 String       @id @default(uuid())
+  documentNumber     String       @unique
+  type               DocumentType
+  title              String
+  employeeId         String?
+  entityType         String?
+  entityId           String?
+  fileAssetId        String?
+  generatedById      String?
+  eSignatureStatus   String       @default("NOT_REQUESTED")
+  eSignatureProvider String?
+  eSignatureRef      String?
+  metadata           Json?
+  createdAt          DateTime     @default(now())
+
+  employee  Employee?  @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+  fileAsset FileAsset? @relation(fields: [fileAssetId], references: [id], onDelete: SetNull)
+
+  @@index([employeeId, type])
+  @@index([type, createdAt])
+  @@map("generated_documents")
+}
+
+// ---------------------------------------------------------------------------
+// Variable Pay, Expenses, Loans & India NEFT Bank Exports (Sec 14)
+// ---------------------------------------------------------------------------
+
+model VariablePayItem {
+  id           String                @id @default(uuid())
+  employeeId   String
+  type         VariablePayType       @default(BONUS)
+  title        String
+  amount       Float
+  month        Int
+  year         Int
+  isTaxable    Boolean               @default(true)
+  status       FinanceApprovalStatus @default(PENDING)
+  notes        String?
+  approvedById String?
+  approvedAt   DateTime?
+  payrollRunId String?
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+
+  employee   Employee    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  payrollRun PayrollRun? @relation(fields: [payrollRunId], references: [id], onDelete: SetNull)
+
+  @@index([employeeId, month, year])
+  @@index([status])
+  @@map("variable_pay_items")
+}
+
+model ExpenseCategory {
+  id              String   @id @default(uuid())
+  name            String   @unique
+  code            String   @unique
+  maxAmount       Float?
+  requiresReceipt Boolean  @default(true)
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  claims ExpenseClaim[]
+
+  @@map("expense_categories")
+}
+
+model ExpenseClaim {
+  id            String                @id @default(uuid())
+  claimNumber   String                @unique
+  employeeId    String
+  categoryId    String
+  title         String
+  description   String?
+  expenseDate   DateTime              @db.Date
+  amount        Float
+  currency      String                @default("INR")
+  receiptFileId String?
+  receiptUrl    String?
+  status        FinanceApprovalStatus @default(PENDING)
+  reviewedById  String?
+  reviewedAt    DateTime?
+  reviewComment String?
+  payrollRunId  String?
+  reimbursedAt  DateTime?
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+
+  employee    Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  category    ExpenseCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  receiptFile FileAsset?      @relation(fields: [receiptFileId], references: [id], onDelete: SetNull)
+  payrollRun  PayrollRun?     @relation(fields: [payrollRunId], references: [id], onDelete: SetNull)
+
+  @@index([employeeId, status])
+  @@index([status])
+  @@map("expense_claims")
+}
+
+model EmployeeLoan {
+  id                 String     @id @default(uuid())
+  loanNumber         String     @unique
+  employeeId         String
+  type               String     @default("LOAN")
+  principalAmount    Float
+  annualInterestRate Float      @default(0)
+  tenureMonths       Int
+  monthlyInstallment Float
+  outstandingBalance Float
+  reason             String
+  status             LoanStatus @default(PENDING)
+  startMonth         Int?
+  startYear          Int?
+  approvedById       String?
+  approvedAt         DateTime?
+  reviewComment      String?
+  settledAt          DateTime?
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
+
+  employee   Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  repayments LoanRepayment[]
+
+  @@index([employeeId, status])
+  @@map("employee_loans")
+}
+
+model LoanRepayment {
+  id                String   @id @default(uuid())
+  loanId            String
+  month             Int
+  year              Int
+  installmentAmount Float
+  principalPart     Float
+  interestPart      Float    @default(0)
+  remainingBalance  Float
+  type              String   @default("PAYROLL")
+  payrollRunId      String?
+  paidAt            DateTime @default(now())
+
+  loan       EmployeeLoan @relation(fields: [loanId], references: [id], onDelete: Cascade)
+  payrollRun PayrollRun?  @relation(fields: [payrollRunId], references: [id], onDelete: SetNull)
+
+  @@index([loanId])
+  @@map("loan_repayments")
+}
+
+model BankExportBatch {
+  id                   String    @id @default(uuid())
+  batchCode            String    @unique
+  payrollRunId         String
+  format               String    @default("INDIA_NEFT")
+  recordCount          Int
+  totalAmount          Float
+  exportedById         String?
+  reconciliationStatus String    @default("EXPORTED")
+  reconciledAt         DateTime?
+  checksum             String    @unique
+  createdAt            DateTime  @default(now())
+
+  payrollRun PayrollRun @relation(fields: [payrollRunId], references: [id], onDelete: Restrict)
+
+  @@index([payrollRunId])
+  @@map("bank_export_batches")
+}
+
+// ---------------------------------------------------------------------------
+// India Statutory Payroll & Tax Compliance (Sec 12)
+// ---------------------------------------------------------------------------
+
+model IndiaTaxConfig {
+  id                   String    @id @default(uuid())
+  financialYear        String    @unique
+  effectiveFrom        DateTime  @db.Date
+  effectiveTo          DateTime? @db.Date
+  isActive             Boolean   @default(true)
+  standardDeductionNew Float     @default(75000)
+  standardDeductionOld Float     @default(50000)
+  rebate87aLimitNew    Float     @default(1200000)
+  rebate87aLimitOld    Float     @default(500000)
+  cessRatePercent      Float     @default(4)
+  newRegimeSlabs       Json
+  oldRegimeSlabs       Json
+  surchargeSlabs       Json
+  epfEmployeeRate      Float     @default(12)
+  epfEmployerRate      Float     @default(12)
+  epfWageCeiling       Float     @default(15000)
+  epfEnforceCeiling    Boolean   @default(true)
+  esiEmployeeRate      Float     @default(0.75)
+  esiEmployerRate      Float     @default(3.25)
+  esiWageCeiling       Float     @default(21000)
+  professionalTaxSlabs Json
+  notes                String?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  @@map("india_tax_configs")
+}
+
+model EmployeeTaxProfile {
+  id                     String    @id @default(uuid())
+  employeeId             String
+  financialYear          String
+  regime                 TaxRegime @default(NEW)
+  state                  String    @default("MH")
+  panNumber              String?
+  pfOptIn                Boolean   @default(true)
+  esiOptIn               Boolean   @default(true)
+  declared80C            Float     @default(0)
+  declared80D            Float     @default(0)
+  declaredHra            Float     @default(0)
+  declaredOtherExemption Float     @default(0)
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, financialYear])
+  @@map("employee_tax_profiles")
 }

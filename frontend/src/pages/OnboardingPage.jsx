@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Circle, Plus, Trash2, UserCheck } from 'lucide-react';
+import { Archive, CheckCircle2, Circle, Plus, RotateCcw, Trash2, UserCheck } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { formatDate, getCurrentPeriod, humanize, statusBadgeVariant } from '../lib/format.js';
+import { Pagination } from '../components/Pagination.jsx';
 import {
   Avatar,
   Badge,
@@ -30,7 +31,11 @@ export function OnboardingPage() {
 
   const [tab, setTab] = useState('plans');
   const [plans, setPlans] = useState([]);
+  const [plansMeta, setPlansMeta] = useState(null);
+  const [plansPage, setPlansPage] = useState(1);
+  const [plansLimit, setPlansLimit] = useState(10);
   const [templates, setTemplates] = useState([]);
+  const [showArchivedTemplates, setShowArchivedTemplates] = useState(false);
   const [employees, setEmployees] = useState([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
@@ -53,11 +58,12 @@ export function OnboardingPage() {
     setLoading(true);
     try {
       const [pRes, tRes, eRes] = await Promise.all([
-        api.get('/onboarding/plans'),
-        api.get('/onboarding/templates'),
-        api.get('/org/employees'),
+        api.get(`/onboarding/plans?page=${plansPage}&limit=${plansLimit}`),
+        api.get(`/onboarding/templates${showArchivedTemplates ? '?archived=true' : ''}`),
+        api.get('/org/employees?limit=200'),
       ]);
       setPlans(pRes.data || []);
+      setPlansMeta(pRes.meta || null);
       setTemplates(tRes.data || []);
       setEmployees(eRes.data || []);
     } catch (err) {
@@ -65,7 +71,7 @@ export function OnboardingPage() {
     } finally {
       setLoading(false);
     }
-  }, [toast]);
+  }, [plansPage, plansLimit, showArchivedTemplates, toast]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -132,8 +138,13 @@ export function OnboardingPage() {
   const handleDeleteTemplate = async () => {
     if (!deleteTemplate) return;
     try {
-      await api.del(`/onboarding/templates/${deleteTemplate.id}`);
-      toast.success('Template deleted');
+      if (deleteTemplate.action === 'restore') {
+        await api.post(`/onboarding/templates/${deleteTemplate.id}/restore`);
+        toast.success('Template restored');
+      } else {
+        await api.del(`/onboarding/templates/${deleteTemplate.id}`);
+        toast.success('Template archived');
+      }
       setDeleteTemplate(null);
       await load();
     } catch (err) {
@@ -168,14 +179,27 @@ export function OnboardingPage() {
         }
       />
 
-      <Tabs
-        active={tab}
-        onChange={setTab}
-        tabs={[
-          { id: 'plans', label: 'Active Plans', count: plans.length },
-          { id: 'templates', label: 'Checklist Templates', count: templates.length },
-        ]}
-      />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Tabs
+          active={tab}
+          onChange={setTab}
+          tabs={[
+            { id: 'plans', label: 'Onboarding Plans', count: plansMeta?.total ?? plans.length },
+            { id: 'templates', label: 'Checklist Templates', count: templates.length },
+          ]}
+        />
+        {canManage && tab === 'templates' && (
+          <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={showArchivedTemplates}
+              onChange={(e) => setShowArchivedTemplates(e.target.checked)}
+              className="rounded border-slate-300 text-teal-700"
+            />
+            Show Archived
+          </label>
+        )}
+      </div>
 
       {loading ? (
         <LoadingState />
@@ -191,6 +215,7 @@ export function OnboardingPage() {
                     <div className="flex flex-wrap items-center gap-3">
                       <Avatar name={`${plan.employee.firstName} ${plan.employee.lastName}`} size="sm" />
                       <span>{plan.employee.firstName} {plan.employee.lastName}</span>
+                      {plan.employmentCycle && <Badge variant="neutral">Cycle #{plan.employmentCycle.cycleNumber}</Badge>}
                       <Badge variant={statusBadgeVariant(plan.status)}>{humanize(plan.status)}</Badge>
                     </div>
                   }
@@ -258,6 +283,15 @@ export function OnboardingPage() {
                 </div>
               </Card>
             ))}
+            <Card className="overflow-hidden">
+              <Pagination
+                meta={plansMeta}
+                loading={loading}
+                label="onboarding plans"
+                onPageChange={setPlansPage}
+                onPageSizeChange={(sz) => { setPlansLimit(sz); setPlansPage(1); }}
+              />
+            </Card>
           </div>
         )
       ) : (
@@ -271,14 +305,23 @@ export function OnboardingPage() {
                 </div>
                 <div className="flex items-center gap-2">
                   {tpl.isDefault && <Badge variant="brand">Default</Badge>}
-                  {canManage && !tpl.isDefault && (
+                  {canManage && tpl.deletedAt ? (
                     <button
                       type="button"
-                      aria-label={`Delete ${tpl.name}`}
-                      onClick={() => setDeleteTemplate(tpl)}
+                      aria-label={`Restore ${tpl.name}`}
+                      onClick={() => setDeleteTemplate({ ...tpl, action: 'restore' })}
+                      className="text-emerald-600 hover:text-emerald-800 cursor-pointer"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </button>
+                  ) : canManage && !tpl.isDefault && (
+                    <button
+                      type="button"
+                      aria-label={`Archive ${tpl.name}`}
+                      onClick={() => setDeleteTemplate({ ...tpl, action: 'archive' })}
                       className="text-slate-400 hover:text-rose-600 cursor-pointer"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <Archive className="h-3.5 w-3.5" />
                     </button>
                   )}
                 </div>
@@ -313,7 +356,9 @@ export function OnboardingPage() {
           <Field label="Employee" required>
             <Select value={form.employeeId} onChange={(e) => setForm({ ...form, employeeId: e.target.value })} required>
               <option value="">Select employee</option>
-              {employees.filter((e) => !plans.some((p) => p.employeeId === e.id)).map((e) => (
+              {employees
+                .filter((e) => !plans.some((p) => p.employeeId === e.id && ['NOT_STARTED', 'IN_PROGRESS'].includes(p.status)))
+                .map((e) => (
                 <option key={e.id} value={e.id}>{e.firstName} {e.lastName} ({e.status})</option>
               ))}
             </Select>
@@ -439,9 +484,15 @@ export function OnboardingPage() {
         open={Boolean(deleteTemplate)}
         onClose={() => setDeleteTemplate(null)}
         onConfirm={handleDeleteTemplate}
-        title="Delete Template?"
-        message={deleteTemplate ? `Delete template "${deleteTemplate.name}"? Existing plans created from it will not be affected.` : ''}
-        confirmLabel="Delete"
+        title={deleteTemplate?.action === 'restore' ? 'Restore Template?' : 'Archive Template?'}
+        message={
+          deleteTemplate?.action === 'restore'
+            ? `Restore checklist template "${deleteTemplate.name}"?`
+            : deleteTemplate
+              ? `Archive template "${deleteTemplate.name}"? Existing plans created from it will not be affected.`
+              : ''
+        }
+        confirmLabel={deleteTemplate?.action === 'restore' ? 'Restore' : 'Archive'}
       />
     </div>
   );

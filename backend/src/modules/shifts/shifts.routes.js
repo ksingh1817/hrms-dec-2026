@@ -5,9 +5,10 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/AppError.js';
 import { toUtcDateOnly } from '../../utils/dates.js';
 import { resolveEmployeeShift } from '../../utils/policyHelper.js';
+import { buildSoftDeleteWhere, restoreData, softDeleteData } from '../../utils/softDelete.js';
 import { recordAuditLog } from '../../utils/audit.js';
 import { authenticate } from '../../middleware/auth.js';
-import { requirePermission } from '../../middleware/rbac.js';
+import { hasPermission, requirePermission } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
 
 const router = Router();
@@ -43,8 +44,10 @@ const assignmentSchema = z.object({
 router.get(
   '/',
   requirePermission('shifts:read'),
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
+    const canManage = hasPermission(req.user, 'shifts:manage');
     const shifts = await prisma.shift.findMany({
+      where: buildSoftDeleteWhere(req.query, canManage),
       orderBy: [{ isDefault: 'desc' }, { startTime: 'asc' }],
       include: { _count: { select: { assignments: true } } },
     });
@@ -97,12 +100,46 @@ router.delete(
   '/:id',
   requirePermission('shifts:manage'),
   asyncHandler(async (req, res) => {
-    const count = await prisma.shiftAssignment.count({ where: { shiftId: req.params.id } });
+    const count = await prisma.shiftAssignment.count({
+      where: {
+        shiftId: req.params.id,
+        OR: [{ effectiveTo: null }, { effectiveTo: { gte: new Date() } }],
+      },
+    });
     if (count > 0) {
-      throw AppError.badRequest('Cannot delete shift with active roster assignments');
+      throw AppError.badRequest('Cannot archive shift with active roster assignments');
     }
-    await prisma.shift.delete({ where: { id: req.params.id } });
-    res.json({ success: true, message: 'Shift deleted' });
+    const shift = await prisma.shift.update({
+      where: { id: req.params.id },
+      data: { ...softDeleteData(req.user.id), isActive: false, isDefault: false },
+    });
+    await recordAuditLog({
+      req,
+      action: 'SHIFT_ARCHIVED',
+      entityType: 'Shift',
+      entityId: shift.id,
+      summary: `Archived shift "${shift.name}" (${shift.code}).`,
+    });
+    res.json({ success: true, message: 'Shift archived', data: shift });
+  })
+);
+
+router.post(
+  '/:id/restore',
+  requirePermission('shifts:manage'),
+  asyncHandler(async (req, res) => {
+    const shift = await prisma.shift.update({
+      where: { id: req.params.id },
+      data: { ...restoreData(), isActive: true },
+    });
+    await recordAuditLog({
+      req,
+      action: 'SHIFT_RESTORED',
+      entityType: 'Shift',
+      entityId: shift.id,
+      summary: `Restored shift "${shift.name}" (${shift.code}).`,
+    });
+    res.json({ success: true, message: 'Shift restored', data: shift });
   })
 );
 

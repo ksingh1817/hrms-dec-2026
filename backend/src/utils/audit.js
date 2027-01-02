@@ -1,4 +1,5 @@
 import { prisma } from '../config/prisma.js';
+import { logger } from '../config/logger.js';
 
 export async function recordAuditLog({
   req = null,
@@ -24,6 +25,6 @@ export async function recordAuditLog({
       },
     });
   } catch (err) {
-    console.warn('Audit log write failed:', err.message);
+    logger.warn({ err, category: 'audit', action, entityType, entityId }, 'Audit log write failed');
   }
 }

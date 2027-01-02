@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, Power, Save, ShieldCheck, Trash2 } from 'lucide-react';
+import { Mail, Plus, Power, RefreshCw, Save, Send, ShieldCheck, Trash2 } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { formatDateTime, humanize } from '../lib/format.js';
+import { Pagination } from '../components/Pagination.jsx';
 import {
   Badge,
   Button,
@@ -30,6 +31,17 @@ export function AccessControlPage() {
   const [permGroups, setPermGroups] = useState({});
   const [users, setUsers] = useState([]);
   const [logs, setLogs] = useState([]);
+  const [auditMeta, setAuditMeta] = useState(null);
+  const [auditPage, setAuditPage] = useState(1);
+  const [auditLimit, setAuditLimit] = useState(20);
+  const [emailLogs, setEmailLogs] = useState([]);
+  const [emailMeta, setEmailMeta] = useState(null);
+  const [emailPage, setEmailPage] = useState(1);
+  const [emailLimit, setEmailLimit] = useState(20);
+  const [emailStatusFilter, setEmailStatusFilter] = useState('');
+  const [smtpStatus, setSmtpStatus] = useState(null);
+  const [testEmailOpen, setTestEmailOpen] = useState(false);
+  const [testEmailTo, setTestEmailTo] = useState('');
   const [selectedRoleId, setSelectedRoleId] = useState('');
   const [draftPermIds, setDraftPermIds] = useState(new Set());
   const [loading, setLoading] = useState(true);
@@ -45,13 +57,29 @@ export function AccessControlPage() {
     setLoading(true);
     try {
       const reqs = [api.get('/rbac/roles'), api.get('/rbac/permissions'), api.get('/rbac/users')];
-      if (canAudit) reqs.push(api.get('/audit?limit=40'));
-      const [rRes, pRes, uRes, aRes] = await Promise.all(reqs);
+      if (canAudit) {
+        const emailQs = new URLSearchParams({ page: String(emailPage), limit: String(emailLimit) });
+        if (emailStatusFilter) emailQs.set('status', emailStatusFilter);
+        reqs.push(
+          api.get(`/audit?page=${auditPage}&limit=${auditLimit}`),
+          api.get('/notifications/status'),
+          api.get(`/notifications/emails?${emailQs.toString()}`)
+        );
+      }
+      const [rRes, pRes, uRes, aRes, smtpRes, eLogRes] = await Promise.all(reqs);
       const roleList = rRes.data || [];
       setRoles(roleList);
       setPermGroups(pRes.data?.grouped || {});
       setUsers(uRes.data || []);
-      if (aRes) setLogs(aRes.data || []);
+      if (aRes) {
+        setLogs(aRes.data || []);
+        setAuditMeta(aRes.meta || null);
+      }
+      if (smtpRes) setSmtpStatus(smtpRes.data || null);
+      if (eLogRes) {
+        setEmailLogs(eLogRes.data || []);
+        setEmailMeta(eLogRes.meta || null);
+      }
 
       setSelectedRoleId((prevId) => {
         const nextId = prevId || roleList[0]?.id || '';
@@ -64,7 +92,7 @@ export function AccessControlPage() {
     } finally {
       setLoading(false);
     }
-  }, [canAudit, toast]);
+  }, [canAudit, auditPage, auditLimit, emailPage, emailLimit, emailStatusFilter, toast]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -155,6 +183,38 @@ export function AccessControlPage() {
     }
   };
 
+  const handleRetryEmail = async (id) => {
+    try {
+      const res = await api.post(`/notifications/emails/${id}/retry`);
+      toast.success(`Email retry status: ${res.data.status}`);
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+    }
+  };
+
+  const handleRetryAllEmails = async () => {
+    try {
+      const res = await api.post('/notifications/emails/retry-failed');
+      toast.success(`Retried ${res.data.attempted}: ${res.data.sent} sent, ${res.data.failed} failed`);
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+    }
+  };
+
+  const handleSendTestEmail = async (e) => {
+    e.preventDefault();
+    try {
+      await api.post('/notifications/test', { toEmail: testEmailTo || undefined });
+      toast.success('Test email sent successfully');
+      setTestEmailOpen(false);
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+    }
+  };
+
   const selectedRole = roles.find((r) => r.id === selectedRoleId);
 
   return (
@@ -177,7 +237,8 @@ export function AccessControlPage() {
         tabs={[
           { id: 'matrix', label: 'Role Permission Matrix', count: roles.length },
           { id: 'users', label: 'User Role Assignments', count: users.length },
-          ...(canAudit ? [{ id: 'audit', label: 'Audit Logs', count: logs.length }] : []),
+          ...(canAudit ? [{ id: 'audit', label: 'Audit Logs', count: auditMeta?.total ?? logs.length }] : []),
+          ...(canAudit ? [{ id: 'emails', label: 'Email Logs', count: emailMeta?.total ?? emailLogs.length }] : []),
         ]}
       />
 
@@ -339,6 +400,100 @@ export function AccessControlPage() {
             </table>
           </div>
         </Card>
+      ) : tab === 'emails' ? (
+        <div className="space-y-4">
+          <Card className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <Badge variant={smtpStatus?.configured ? 'success' : 'warning'}>
+                <Mail className="h-3.5 w-3.5" />
+                {smtpStatus?.configured ? `SMTP Configured (${smtpStatus.from})` : 'SMTP Not Configured (.env)'}
+              </Badge>
+              <select
+                value={emailStatusFilter}
+                onChange={(e) => { setEmailStatusFilter(e.target.value); setEmailPage(1); }}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="">All Statuses</option>
+                {['SENT', 'FAILED', 'SKIPPED', 'PENDING'].map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+            </div>
+            {canManage && (
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="secondary" onClick={handleRetryAllEmails}>
+                  <RefreshCw className="h-3.5 w-3.5" /> Retry Failed
+                </Button>
+                <Button size="sm" onClick={() => { setTestEmailTo(currentUser?.email || ''); setTestEmailOpen(true); }}>
+                  <Send className="h-3.5 w-3.5" /> Send Test Email
+                </Button>
+              </div>
+            )}
+          </Card>
+
+          <Card className="overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-500 uppercase">
+                  <tr>
+                    <th className="px-5 py-3">Time</th>
+                    <th className="px-4 py-3">Recipient</th>
+                    <th className="px-4 py-3">Template / Subject</th>
+                    <th className="px-4 py-3">Status</th>
+                    <th className="px-4 py-3">Attempts / Error</th>
+                    <th className="px-4 py-3 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {emailLogs.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-5 py-8 text-center text-xs text-slate-400">
+                        No email delivery logs recorded yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    emailLogs.map((el) => (
+                      <tr key={el.id} className="hover:bg-slate-50/60">
+                        <td className="px-5 py-3 text-xs text-slate-500 whitespace-nowrap">{formatDateTime(el.createdAt)}</td>
+                        <td className="px-4 py-3 text-xs font-medium text-slate-800">{el.toEmail}</td>
+                        <td className="px-4 py-3">
+                          <p className="text-xs font-medium text-slate-900">{el.subject}</p>
+                          <p className="text-[11px] font-mono text-slate-500">{el.templateKey}</p>
+                        </td>
+                        <td className="px-4 py-3">
+                          <Badge
+                            variant={
+                              el.status === 'SENT' ? 'success' : el.status === 'FAILED' ? 'danger' : el.status === 'SKIPPED' ? 'warning' : 'neutral'
+                            }
+                          >
+                            {el.status}
+                          </Badge>
+                        </td>
+                        <td className="px-4 py-3 text-xs text-slate-500 max-w-xs truncate">
+                          {el.attempts} {el.lastError ? `· ${el.lastError}` : ''}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          {canManage && el.status !== 'SENT' && (
+                            <Button size="xs" variant="ghost" onClick={() => handleRetryEmail(el.id)}>
+                              <RefreshCw className="h-3.5 w-3.5" /> Retry
+                            </Button>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+              <Pagination
+                meta={emailMeta}
+                loading={loading}
+                label="email logs"
+                onPageChange={setEmailPage}
+                onPageSizeChange={(sz) => { setEmailLimit(sz); setEmailPage(1); }}
+              />
+            </div>
+          </Card>
+        </div>
       ) : (
         <div className="space-y-3">
           <Input
@@ -379,6 +534,13 @@ export function AccessControlPage() {
                     ))}
                 </tbody>
               </table>
+              <Pagination
+                meta={auditMeta}
+                loading={loading}
+                label="audit logs"
+                onPageChange={setAuditPage}
+                onPageSizeChange={(sz) => { setAuditLimit(sz); setAuditPage(1); }}
+              />
             </div>
           </Card>
         </div>
@@ -408,6 +570,24 @@ export function AccessControlPage() {
         message={deleteRoleTarget ? `Permanently delete custom role "${deleteRoleTarget.name}"?` : ''}
         confirmLabel="Delete Role"
       />
+
+      <Modal
+        open={testEmailOpen}
+        onClose={() => setTestEmailOpen(false)}
+        title="Send SMTP Test Email"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setTestEmailOpen(false)}>Cancel</Button>
+            <Button type="submit" form="test-email-form">Send Test</Button>
+          </>
+        }
+      >
+        <form id="test-email-form" onSubmit={handleSendTestEmail} className="space-y-3">
+          <Field label="Recipient Email" required>
+            <Input type="email" value={testEmailTo} onChange={(e) => setTestEmailTo(e.target.value)} required />
+          </Field>
+        </form>
+      </Modal>
 
       <Modal
         open={roleModal}

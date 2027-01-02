@@ -1,18 +1,20 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Archive,
   ArrowDownToLine,
   CheckCircle2,
   Laptop,
   Package,
   Plus,
+  RotateCcw,
   Send,
   Tag,
-  Trash2,
   Wrench,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { formatCurrency, formatDate, humanize, statusBadgeVariant } from '../lib/format.js';
+import { Pagination } from '../components/Pagination.jsx';
 import {
   Badge,
   Button,
@@ -40,7 +42,14 @@ export function AssetsPage() {
   const [tab, setTab] = useState(canReadAll ? 'inventory' : 'my');
   const [summary, setSummary] = useState(null);
   const [assets, setAssets] = useState([]);
+  const [assetsMeta, setAssetsMeta] = useState(null);
+  const [assetsPage, setAssetsPage] = useState(1);
+  const [assetsLimit, setAssetsLimit] = useState(20);
+  const [showArchived, setShowArchived] = useState(false);
   const [allocations, setAllocations] = useState([]);
+  const [allocMeta, setAllocMeta] = useState(null);
+  const [allocPage, setAllocPage] = useState(1);
+  const [allocLimit, setAllocLimit] = useState(20);
   const [myAllocations, setMyAllocations] = useState([]);
   const [categories, setCategories] = useState([]);
   const [employees, setEmployees] = useState([]);
@@ -74,20 +83,21 @@ export function AssetsPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const qs = new URLSearchParams();
+      const qs = new URLSearchParams({ page: String(assetsPage), limit: String(assetsLimit) });
       if (statusFilter) qs.set('status', statusFilter);
       if (search) qs.set('search', search);
+      if (showArchived) qs.set('archived', 'true');
 
       const reqs = [
-        api.get('/assets/allocations?scope=me'),
-        api.get('/assets/categories'),
+        api.get('/assets/allocations?scope=me&limit=50'),
+        api.get(`/assets/categories${showArchived ? '?archived=true' : ''}`),
       ];
       if (canReadAll) {
         reqs.push(
           api.get('/assets/summary'),
           api.get(`/assets?${qs.toString()}`),
-          api.get('/assets/allocations'),
-          api.get('/org/employees')
+          api.get(`/assets/allocations?page=${allocPage}&limit=${allocLimit}`),
+          api.get('/org/employees?limit=200')
         );
       }
       const [myRes, catRes, sumRes, astRes, allAllocRes, empRes] = await Promise.all(reqs);
@@ -98,15 +108,21 @@ export function AssetsPage() {
         setAssetForm((prev) => (prev.categoryId ? prev : { ...prev, categoryId: catList[0].id }));
       }
       if (sumRes) setSummary(sumRes.data);
-      if (astRes) setAssets(astRes.data || []);
-      if (allAllocRes) setAllocations(allAllocRes.data || []);
+      if (astRes) {
+        setAssets(astRes.data || []);
+        setAssetsMeta(astRes.meta || null);
+      }
+      if (allAllocRes) {
+        setAllocations(allAllocRes.data || []);
+        setAllocMeta(allAllocRes.meta || null);
+      }
       if (empRes) setEmployees(empRes.data || []);
     } catch (err) {
       toast.error(err.message);
     } finally {
       setLoading(false);
     }
-  }, [canReadAll, statusFilter, search, toast]);
+  }, [canReadAll, statusFilter, search, assetsPage, assetsLimit, allocPage, allocLimit, showArchived, toast]);
 
   useEffect(() => {
     const t = setTimeout(load, 150);
@@ -240,24 +256,37 @@ export function AssetsPage() {
         </div>
       )}
 
-      <Tabs
-        active={tab}
-        onChange={setTab}
-        tabs={[
-          ...(canReadAll
-            ? [
-                { id: 'inventory', label: 'Inventory', count: assets.length },
-                {
-                  id: 'allocations',
-                  label: 'Allocations & Submissions',
-                  count: allocations.filter((a) => a.status === 'SUBMISSION_PENDING').length,
-                },
-              ]
-            : []),
-          { id: 'my', label: 'My Assets', count: myAllocations.filter((a) => a.status !== 'SUBMITTED').length },
-          ...(canReadAll ? [{ id: 'categories', label: 'Categories', count: categories.length }] : []),
-        ]}
-      />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Tabs
+          active={tab}
+          onChange={setTab}
+          tabs={[
+            ...(canReadAll
+              ? [
+                  { id: 'inventory', label: 'Inventory', count: assetsMeta?.total ?? assets.length },
+                  {
+                    id: 'allocations',
+                    label: 'Allocations & Submissions',
+                    count: allocMeta?.total ?? allocations.length,
+                  },
+                ]
+              : []),
+            { id: 'my', label: 'My Assets', count: myAllocations.filter((a) => a.status !== 'SUBMITTED').length },
+            ...(canReadAll ? [{ id: 'categories', label: 'Categories', count: categories.length }] : []),
+          ]}
+        />
+        {canManage && (tab === 'inventory' || tab === 'categories') && (
+          <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={showArchived}
+              onChange={(e) => { setShowArchived(e.target.checked); setAssetsPage(1); }}
+              className="rounded border-slate-300 text-teal-700"
+            />
+            Show Archived
+          </label>
+        )}
+      </div>
 
       {loading ? (
         <LoadingState />
@@ -268,9 +297,9 @@ export function AssetsPage() {
               className="max-w-xs"
               placeholder="Search tag, name, brand, serial..."
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => { setSearch(e.target.value); setAssetsPage(1); }}
             />
-            <Select className="w-48" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+            <Select className="w-48" value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setAssetsPage(1); }}>
               <option value="">All Statuses</option>
               {['AVAILABLE', 'ALLOCATED', 'RETURN_PENDING', 'UNDER_MAINTENANCE', 'LOST', 'RETIRED'].map((s) => (
                 <option key={s} value={s}>{humanize(s)}</option>
@@ -314,12 +343,13 @@ export function AssetsPage() {
                         <td className="px-4 py-3.5"><Badge variant={statusBadgeVariant(a.condition)}>{a.condition}</Badge></td>
                         <td className="px-4 py-3.5"><Badge variant={statusBadgeVariant(a.status)}>{humanize(a.status)}</Badge></td>
                         <td className="px-4 py-3.5 text-right">
-                          {canManage && a.status === 'AVAILABLE' && (
+                          <div className="inline-flex items-center gap-1">
+                          {canManage && !a.deletedAt && a.status === 'AVAILABLE' && (
                             <Button size="xs" onClick={() => setAllocModal(a)}>
                               <Send className="h-3.5 w-3.5" /> Allocate
                             </Button>
                           )}
-                          {canManage && a.activeAllocation && (
+                          {canManage && !a.deletedAt && a.activeAllocation && (
                             <Button
                               size="xs"
                               variant="subtle"
@@ -331,11 +361,54 @@ export function AssetsPage() {
                               <ArrowDownToLine className="h-3.5 w-3.5" /> Accept Return
                             </Button>
                           )}
+                          {canManage && (a.deletedAt ? (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              aria-label={`Restore ${a.assetTag}`}
+                              onClick={async () => {
+                                try {
+                                  await api.post(`/assets/${a.id}/restore`);
+                                  toast.success(`Restored ${a.assetTag}`);
+                                  await load();
+                                } catch (err) {
+                                  toast.error(err.message);
+                                }
+                              }}
+                            >
+                              <RotateCcw className="h-3.5 w-3.5 text-emerald-700" /> Restore
+                            </Button>
+                          ) : !a.activeAllocation && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              aria-label={`Archive ${a.assetTag}`}
+                              onClick={async () => {
+                                try {
+                                  await api.del(`/assets/${a.id}`);
+                                  toast.success(`Archived ${a.assetTag}`);
+                                  await load();
+                                } catch (err) {
+                                  toast.error(err.message);
+                                }
+                              }}
+                            >
+                              <Archive className="h-3.5 w-3.5 text-slate-500" />
+                            </Button>
+                          ))}
+                          </div>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
+                <Pagination
+                  meta={assetsMeta}
+                  loading={loading}
+                  label="assets"
+                  onPageChange={setAssetsPage}
+                  onPageSizeChange={(sz) => { setAssetsLimit(sz); setAssetsPage(1); }}
+                />
               </div>
             )}
           </Card>
@@ -393,6 +466,13 @@ export function AssetsPage() {
                   ))}
                 </tbody>
               </table>
+              <Pagination
+                meta={allocMeta}
+                loading={loading}
+                label="allocations"
+                onPageChange={setAllocPage}
+                onPageSizeChange={(sz) => { setAllocLimit(sz); setAllocPage(1); }}
+              />
             </div>
           )}
         </Card>
@@ -447,18 +527,39 @@ export function AssetsPage() {
               </div>
               <div className="flex flex-col items-end gap-2">
                 <Badge variant="neutral">{cat._count.assets} items</Badge>
-                {canManage && cat._count.assets === 0 && (
+                {canManage && cat.deletedAt ? (
                   <button
                     type="button"
-                    aria-label={`Delete ${cat.name}`}
+                    aria-label={`Restore ${cat.name}`}
                     onClick={async () => {
-                      await api.del(`/assets/categories/${cat.id}`);
-                      toast.success('Category deleted');
-                      await load();
+                      try {
+                        await api.post(`/assets/categories/${cat.id}/restore`);
+                        toast.success('Category restored');
+                        await load();
+                      } catch (err) {
+                        toast.error(err.message);
+                      }
+                    }}
+                    className="text-emerald-600 hover:text-emerald-800 cursor-pointer"
+                  >
+                    <RotateCcw className="h-4 w-4" />
+                  </button>
+                ) : canManage && cat._count.assets === 0 && (
+                  <button
+                    type="button"
+                    aria-label={`Archive ${cat.name}`}
+                    onClick={async () => {
+                      try {
+                        await api.del(`/assets/categories/${cat.id}`);
+                        toast.success('Category archived');
+                        await load();
+                      } catch (err) {
+                        toast.error(err.message);
+                      }
                     }}
                     className="text-slate-400 hover:text-rose-600 cursor-pointer"
                   >
-                    <Trash2 className="h-4 w-4" />
+                    <Archive className="h-4 w-4" />
                   </button>
                 )}
               </div>

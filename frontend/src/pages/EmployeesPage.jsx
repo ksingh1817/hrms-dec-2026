@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Eye, Pencil, Plus, Search, Users } from 'lucide-react';
-import { api } from '../lib/api.js';
+import { Archive, Eye, History, Pencil, Plus, RotateCcw, Search, UserCheck, Users } from 'lucide-react';
+import { api, downloadAuthenticatedFile } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { formatDate, formatWeekendLabel, humanize, statusBadgeVariant } from '../lib/format.js';
+import { Pagination } from '../components/Pagination.jsx';
 import {
   Avatar,
   Badge,
   Button,
   Card,
+  ConfirmDialog,
   EmptyState,
   Field,
   Input,
@@ -21,7 +23,12 @@ import {
 export function EmployeesPage() {
   const { hasPermission } = useAuth();
   const toast = useToast();
+  const canManage = hasPermission('employees:manage');
   const [employees, setEmployees] = useState([]);
+  const [meta, setMeta] = useState(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [showArchived, setShowArchived] = useState(false);
   const [departments, setDepartments] = useState([]);
   const [designations, setDesignations] = useState([]);
   const [shifts, setShifts] = useState([]);
@@ -32,6 +39,9 @@ export function EmployeesPage() {
   const [addOpen, setAddOpen] = useState(false);
   const [editEmp, setEditEmp] = useState(null);
   const [editForm, setEditForm] = useState({ firstName: '', lastName: '', phone: '', departmentId: '', designationId: '', managerId: '', workLocation: '', employmentType: 'FULL_TIME', status: 'ACTIVE' });
+  const [archiveTarget, setArchiveTarget] = useState(null);
+  const [rehireEmp, setRehireEmp] = useState(null);
+  const [rehireForm, setRehireForm] = useState({ joinDate: new Date().toISOString().slice(0, 10), employmentType: 'FULL_TIME', status: 'PREBOARDING', createOnboardingPlan: true, overrideEligibility: false, notes: '' });
   const [selected, setSelected] = useState(null);
   const [detail, setDetail] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -58,6 +68,9 @@ export function EmployeesPage() {
     setLoading(true);
     try {
       const qs = new URLSearchParams();
+      qs.set('page', String(page));
+      qs.set('limit', String(pageSize));
+      if (showArchived) qs.set('archived', 'true');
       if (search) qs.set('search', search);
       if (deptFilter) qs.set('departmentId', deptFilter);
       if (statusFilter) qs.set('status', statusFilter);
@@ -69,6 +82,7 @@ export function EmployeesPage() {
         api.get('/shifts'),
       ]);
       setEmployees(empRes.data || []);
+      setMeta(empRes.meta || null);
       setDepartments(deptRes.data || []);
       setDesignations(desigRes.data || []);
       setShifts(shiftRes.data || []);
@@ -77,7 +91,7 @@ export function EmployeesPage() {
     } finally {
       setLoading(false);
     }
-  }, [search, deptFilter, statusFilter, toast]);
+  }, [page, pageSize, showArchived, search, deptFilter, statusFilter, toast]);
 
   useEffect(() => {
     const t = setTimeout(load, 200);
@@ -122,6 +136,40 @@ export function EmployeesPage() {
       });
       toast.success('Employee updated');
       setEditEmp(null);
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleArchiveOrRestore = async () => {
+    if (!archiveTarget) return;
+    try {
+      if (archiveTarget.action === 'restore') {
+        await api.post(`/org/employees/${archiveTarget.emp.id}/restore`);
+        toast.success(`Restored ${archiveTarget.emp.firstName} ${archiveTarget.emp.lastName}`);
+      } else {
+        await api.del(`/org/employees/${archiveTarget.emp.id}`);
+        toast.success(`Archived ${archiveTarget.emp.firstName} ${archiveTarget.emp.lastName}`);
+      }
+      setArchiveTarget(null);
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+      setArchiveTarget(null);
+    }
+  };
+
+  const handleRehire = async (e) => {
+    e.preventDefault();
+    if (!rehireEmp) return;
+    setSaving(true);
+    try {
+      await api.post(`/org/employees/${rehireEmp.id}/rehire`, rehireForm);
+      toast.success(`${rehireEmp.firstName} ${rehireEmp.lastName} rehired into a new employment cycle`);
+      setRehireEmp(null);
       await load();
     } catch (err) {
       toast.error(err.message);
@@ -175,27 +223,37 @@ export function EmployeesPage() {
               className="pl-9"
               placeholder="Search name, email, or employee code..."
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => { setSearch(e.target.value); setPage(1); }}
             />
           </div>
           <div className="md:col-span-3">
-            <Select value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)}>
+            <Select value={deptFilter} onChange={(e) => { setDeptFilter(e.target.value); setPage(1); }}>
               <option value="">All Departments</option>
               {departments.map((d) => (
                 <option key={d.id} value={d.id}>{d.name}</option>
               ))}
             </Select>
           </div>
-          <div className="md:col-span-3">
-            <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+          <div className="md:col-span-2">
+            <Select value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}>
               <option value="">All Statuses</option>
               {['PREBOARDING', 'ACTIVE', 'ON_LEAVE', 'NOTICE_PERIOD', 'EXITED', 'TERMINATED'].map((s) => (
                 <option key={s} value={s}>{humanize(s)}</option>
               ))}
             </Select>
           </div>
-          <div className="md:col-span-1 flex items-center justify-end text-xs text-slate-500 font-medium">
-            {employees.length} shown
+          <div className="md:col-span-2 flex items-center justify-end gap-3 text-xs">
+            {canManage && (
+              <label className="inline-flex items-center gap-1.5 text-slate-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={showArchived}
+                  onChange={(e) => { setShowArchived(e.target.checked); setPage(1); }}
+                  className="rounded border-slate-300 text-teal-700"
+                />
+                Archived
+              </label>
+            )}
           </div>
         </div>
       </Card>
@@ -279,10 +337,51 @@ export function EmployeesPage() {
                     <td className="px-4 py-3.5 text-xs text-slate-600">{formatDate(emp.joinDate)}</td>
                     <td className="px-4 py-3.5 text-right">
                       <div className="inline-flex items-center gap-1">
-                        {hasPermission('employees:manage') && (
+                        {canManage && !emp.deletedAt && ['EXITED', 'TERMINATED'].includes(emp.status) && (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            aria-label={`Rehire ${emp.firstName}`}
+                            onClick={() => {
+                              setRehireEmp(emp);
+                              setRehireForm({
+                                joinDate: new Date().toISOString().slice(0, 10),
+                                employmentType: emp.employmentType || 'FULL_TIME',
+                                status: 'PREBOARDING',
+                                createOnboardingPlan: true,
+                                overrideEligibility: false,
+                                notes: '',
+                              });
+                            }}
+                          >
+                            <UserCheck className="h-3.5 w-3.5 text-teal-700" /> Rehire
+                          </Button>
+                        )}
+                        {canManage && !emp.deletedAt && (
                           <Button variant="ghost" size="xs" aria-label={`Edit ${emp.firstName}`} onClick={() => openEdit(emp)}>
                             <Pencil className="h-3.5 w-3.5 text-slate-600" />
                           </Button>
+                        )}
+                        {canManage && (
+                          emp.deletedAt ? (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              aria-label={`Restore ${emp.firstName}`}
+                              onClick={() => setArchiveTarget({ emp, action: 'restore' })}
+                            >
+                              <RotateCcw className="h-3.5 w-3.5 text-emerald-700" /> Restore
+                            </Button>
+                          ) : (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              aria-label={`Archive ${emp.firstName}`}
+                              onClick={() => setArchiveTarget({ emp, action: 'archive' })}
+                            >
+                              <Archive className="h-3.5 w-3.5 text-slate-500" />
+                            </Button>
+                          )
                         )}
                         <Button variant="ghost" size="xs" onClick={() => openDetail(emp)}>
                           <Eye className="h-3.5 w-3.5" /> Profile
@@ -293,6 +392,13 @@ export function EmployeesPage() {
                 ))}
               </tbody>
             </table>
+            <Pagination
+              meta={meta}
+              loading={loading}
+              label="employees"
+              onPageChange={setPage}
+              onPageSizeChange={(sz) => { setPageSize(sz); setPage(1); }}
+            />
           </div>
         )}
       </Card>
@@ -516,6 +622,67 @@ export function EmployeesPage() {
               </div>
             )}
 
+            {detail.employmentCycles?.length > 0 && (
+              <div>
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2 flex items-center gap-1.5">
+                  <History className="h-3.5 w-3.5" /> Employment Cycles ({detail.employmentCycles.length})
+                </h4>
+                <div className="space-y-2">
+                  {detail.employmentCycles.map((cycle) => (
+                    <div key={cycle.id} className="border border-slate-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                      <div>
+                        <p className="font-semibold text-slate-800">
+                          Cycle #{cycle.cycleNumber} · {humanize(cycle.employmentType)}
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          {formatDate(cycle.joinDate)} → {cycle.exitDate ? formatDate(cycle.exitDate) : 'Present'}
+                          {cycle.onboardingPlans?.length > 0 && ` · ${cycle.onboardingPlans.length} onboarding`}
+                          {cycle.offboardingCases?.length > 0 && ` · ${cycle.offboardingCases.length} offboarding`}
+                        </p>
+                      </div>
+                      <Badge variant={statusBadgeVariant(cycle.status)}>{humanize(cycle.status)}</Badge>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div>
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
+                Generate Official HR Letters (PDF)
+              </h4>
+              <div className="flex flex-wrap gap-2">
+                {[
+                  { type: 'EMPLOYMENT_VERIFICATION', label: 'Verification Letter' },
+                  { type: 'SALARY_CERTIFICATE', label: 'Salary Certificate' },
+                  ...(canManage ? [
+                    { type: 'OFFER_LETTER', label: 'Offer Letter' },
+                    { type: 'EXPERIENCE_LETTER', label: 'Experience Letter' },
+                    { type: 'ONBOARDING_SUMMARY', label: 'Onboarding Summary' },
+                  ] : []),
+                ].map((doc) => (
+                  <Button
+                    key={doc.type}
+                    size="xs"
+                    variant="secondary"
+                    onClick={async () => {
+                      try {
+                        const res = await downloadAuthenticatedFile('/documents/generate', `${doc.type}.pdf`, {
+                          method: 'POST',
+                          body: { type: doc.type, employeeId: detail.id, storeInCloud: true },
+                        });
+                        toast.success(`Generated ${res.filename}`);
+                      } catch (err) {
+                        toast.error(err.message);
+                      }
+                    }}
+                  >
+                    {doc.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
             <div>
               <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
                 Assigned Assets ({detail.assetAllocations?.length || 0})
@@ -541,6 +708,72 @@ export function EmployeesPage() {
           </div>
         )}
       </Modal>
+
+      <Modal
+        open={Boolean(rehireEmp)}
+        onClose={() => setRehireEmp(null)}
+        title={rehireEmp ? `Rehire · ${rehireEmp.firstName} ${rehireEmp.lastName}` : ''}
+        subtitle="Starts a new Employment Cycle while preserving previous onboarding, offboarding, and payroll history."
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setRehireEmp(null)}>Cancel</Button>
+            <Button type="submit" form="rehire-emp-form" loading={saving}>Confirm Rehire</Button>
+          </>
+        }
+      >
+        <form id="rehire-emp-form" onSubmit={handleRehire} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <Field label="New Join Date" required>
+              <Input type="date" value={rehireForm.joinDate} onChange={(e) => setRehireForm({ ...rehireForm, joinDate: e.target.value })} required />
+            </Field>
+            <Field label="Employment Type">
+              <Select value={rehireForm.employmentType} onChange={(e) => setRehireForm({ ...rehireForm, employmentType: e.target.value })}>
+                {['FULL_TIME', 'PART_TIME', 'CONTRACT', 'INTERN'].map((t) => (
+                  <option key={t} value={t}>{humanize(t)}</option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="Initial Status">
+              <Select value={rehireForm.status} onChange={(e) => setRehireForm({ ...rehireForm, status: e.target.value })}>
+                <option value="PREBOARDING">Preboarding</option>
+                <option value="ACTIVE">Active</option>
+              </Select>
+            </Field>
+          </div>
+          <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+            <input
+              type="checkbox"
+              checked={rehireForm.createOnboardingPlan}
+              onChange={(e) => setRehireForm({ ...rehireForm, createOnboardingPlan: e.target.checked })}
+            />
+            Start a new onboarding checklist plan for this cycle
+          </label>
+          <label className="flex items-center gap-2 text-xs font-medium text-amber-800">
+            <input
+              type="checkbox"
+              checked={rehireForm.overrideEligibility}
+              onChange={(e) => setRehireForm({ ...rehireForm, overrideEligibility: e.target.checked })}
+            />
+            Override rehire-ineligible flag (if previously marked ineligible)
+          </label>
+          <Field label="Notes">
+            <Input value={rehireForm.notes} onChange={(e) => setRehireForm({ ...rehireForm, notes: e.target.value })} placeholder="Returning to Engineering team..." />
+          </Field>
+        </form>
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(archiveTarget)}
+        onClose={() => setArchiveTarget(null)}
+        onConfirm={handleArchiveOrRestore}
+        title={archiveTarget?.action === 'restore' ? 'Restore Employee' : 'Archive Employee'}
+        message={
+          archiveTarget?.action === 'restore'
+            ? `Restore "${archiveTarget.emp.firstName} ${archiveTarget.emp.lastName}" back into the active directory?`
+            : `Archive "${archiveTarget?.emp.firstName} ${archiveTarget?.emp.lastName}"? Login access will be revoked, while historical payroll and lifecycle records remain preserved.`
+        }
+        confirmLabel={archiveTarget?.action === 'restore' ? 'Restore' : 'Archive'}
+      />
     </div>
   );
 }

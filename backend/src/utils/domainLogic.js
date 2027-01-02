@@ -25,6 +25,11 @@ export function evaluateAttendance({
   const isHoliday = isPublicHoliday(date, holidays);
   const breakMinutes = Number(shift?.breakMinutes ?? 60);
   const graceMinutes = Number(shift?.gracePeriodMinutes ?? policy?.defaultGraceMinutes ?? 15);
+  const lateMarkThreshold = Number(
+    policy?.lateMarkThresholdMinutes !== undefined && policy?.lateMarkThresholdMinutes !== null
+      ? policy.lateMarkThresholdMinutes
+      : (shift?.lateAfterMinutes ?? graceMinutes)
+  );
   const earlyExitGrace = Number(shift?.earlyExitGraceMinutes ?? policy?.earlyExitThresholdMinutes ?? 15);
   const halfDayHours = Number(shift?.halfDayHours ?? policy?.halfDayHours ?? 4);
   const fullDayHours = Number(shift?.fullDayHours ?? policy?.workHoursPerDay ?? 8);
@@ -71,6 +76,8 @@ export function evaluateAttendance({
     }
   }
 
+  const isLateMarked = lateMinutes > 0 && lateMinutes >= lateMarkThreshold;
+
   let status = 'ABSENT';
   if (!clockIn) {
     if (isHoliday) status = 'HOLIDAY';
@@ -84,13 +91,13 @@ export function evaluateAttendance({
     const effectiveHours = effectiveMinutes / 60;
     if (effectiveHours < halfDayHours) {
       status = 'HALF_DAY';
-    } else if (lateMinutes > 0) {
+    } else if (isLateMarked) {
       status = 'LATE';
     } else {
       status = 'PRESENT';
     }
   } else {
-    status = lateMinutes > 0 ? 'LATE' : 'PRESENT';
+    status = isLateMarked ? 'LATE' : 'PRESENT';
   }
 
   return {
@@ -234,6 +241,20 @@ export function canTransitionLeaveStatus(fromStatus, toStatus) {
  * - Overdrawn leave deduction
  * - Optional asset damage/loss recovery fee
  */
+export function computeApprovedOvertimePay(approvedRequests = [], hourlyRate = 0, fallbackMultiplier = 1.5) {
+  let approvedMinutes = 0;
+  let totalPay = 0;
+  for (const ot of approvedRequests) {
+    if (ot.status !== 'APPROVED') continue;
+    const mins = Number(ot.approvedMinutes > 0 ? ot.approvedMinutes : ot.overtimeMinutes || 0);
+    if (mins <= 0) continue;
+    const mult = Number(ot.rateMultiplier || fallbackMultiplier || 1.5);
+    approvedMinutes += mins;
+    totalPay += (mins / 60) * Number(hourlyRate || 0) * mult;
+  }
+  return { approvedMinutes: Math.round(approvedMinutes), overtimePay: round2(totalPay) };
+}
+
 export function computePayslipBreakdown({
   baseSalary,
   components = [],
@@ -245,6 +266,11 @@ export function computePayslipBreakdown({
   absentDays = 0,
   overdrawnLeaveDays = 0,
   overtimeMinutes = 0,
+  overtimePayOverride = null,
+  variablePayTotal = 0,
+  reimbursementTotal = 0,
+  loanDeduction = 0,
+  indiaStatutory = null,
   assetDamageFee = 0,
   workHoursPerDay = 8,
   overtimeRateMultiplier = 1.5,
@@ -289,12 +315,26 @@ export function computePayslipBreakdown({
   }
 
   const overtimePay =
-    overtimeMinutes > 0
-      ? round2((overtimeMinutes / 60) * hourlyRate * Number(overtimeRateMultiplier || 1.5))
-      : 0;
+    overtimePayOverride !== null
+      ? round2(Math.max(0, Number(overtimePayOverride)))
+      : overtimeMinutes > 0
+        ? round2((overtimeMinutes / 60) * hourlyRate * Number(overtimeRateMultiplier || 1.5))
+        : 0;
   if (overtimePay > 0) {
     earningsBreakdown.push({ name: 'Overtime Pay', code: 'OT', amount: overtimePay });
     grossEarnings += overtimePay;
+  }
+
+  const safeVariablePay = round2(Math.max(0, Number(variablePayTotal || 0)));
+  if (safeVariablePay > 0) {
+    earningsBreakdown.push({ name: 'Variable Pay / Bonus / Arrears', code: 'VAR_PAY', amount: safeVariablePay });
+    grossEarnings += safeVariablePay;
+  }
+
+  const safeReimbursement = round2(Math.max(0, Number(reimbursementTotal || 0)));
+  if (safeReimbursement > 0) {
+    earningsBreakdown.push({ name: 'Expense Reimbursements', code: 'REIMB', amount: safeReimbursement });
+    grossEarnings += safeReimbursement;
   }
 
   const totalLopDays = round2(Number(unpaidLeaveDays || 0) + Number(absentDays || 0));
@@ -329,6 +369,51 @@ export function computePayslipBreakdown({
     totalDeductions += safeDamageFee;
   }
 
+  const safeLoanDeduction = round2(Math.max(0, Number(loanDeduction || 0)));
+  if (safeLoanDeduction > 0) {
+    deductionsBreakdown.push({
+      name: 'Loan / Advance Recovery',
+      code: 'LOAN_EMI',
+      amount: safeLoanDeduction,
+    });
+    totalDeductions += safeLoanDeduction;
+  }
+
+  let epfEmployee = 0;
+  let esiEmployee = 0;
+  let professionalTax = 0;
+  let tdsDeduction = 0;
+  let statutoryBreakdown = null;
+  let employerContributions = null;
+
+  if (indiaStatutory) {
+    epfEmployee = round2(indiaStatutory.epfEmployee || 0);
+    esiEmployee = round2(indiaStatutory.esiEmployee || 0);
+    professionalTax = round2(indiaStatutory.professionalTax || 0);
+    tdsDeduction = round2(indiaStatutory.monthlyTds || 0);
+    if (epfEmployee > 0) {
+      deductionsBreakdown.push({ name: 'Employee PF (EPF)', code: 'EPF', amount: epfEmployee });
+      totalDeductions += epfEmployee;
+    }
+    if (esiEmployee > 0) {
+      deductionsBreakdown.push({ name: 'Employee ESI', code: 'ESI', amount: esiEmployee });
+      totalDeductions += esiEmployee;
+    }
+    if (professionalTax > 0) {
+      deductionsBreakdown.push({ name: `Professional Tax (${indiaStatutory.state})`, code: 'PT', amount: professionalTax });
+      totalDeductions += professionalTax;
+    }
+    if (tdsDeduction > 0) {
+      deductionsBreakdown.push({ name: `Income Tax TDS (${indiaStatutory.regime})`, code: 'TDS', amount: tdsDeduction });
+      totalDeductions += tdsDeduction;
+    }
+    statutoryBreakdown = indiaStatutory;
+    employerContributions = {
+      'Employer PF (EPF)': round2(indiaStatutory.epfEmployer || 0),
+      'Employer ESI': round2(indiaStatutory.esiEmployer || 0),
+    };
+  }
+
   grossEarnings = round2(grossEarnings);
   totalDeductions = round2(totalDeductions);
   const netPay = round2(Math.max(0, grossEarnings - totalDeductions));
@@ -345,8 +430,16 @@ export function computePayslipBreakdown({
     deductionsBreakdown,
     grossEarnings,
     overtimePay,
+    variablePayTotal: safeVariablePay,
+    reimbursementTotal: safeReimbursement,
     lopDeduction,
     overdrawnLeaveDeduction,
+    loanDeduction: safeLoanDeduction,
+    epfEmployee,
+    esiEmployee,
+    professionalTax,
+    tdsDeduction,
+    ...(statutoryBreakdown ? { statutoryBreakdown, employerContributions } : {}),
     totalDeductions,
     netPay,
   };

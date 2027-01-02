@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Building2, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Archive, Building2, Pencil, Plus, RotateCcw } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import {
@@ -27,6 +27,7 @@ export function OrganizationPage() {
   const [designations, setDesignations] = useState([]);
   const [employees, setEmployees] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [showArchived, setShowArchived] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState(null); // null = create, obj = edit
   const [deleteTarget, setDeleteTarget] = useState(null); // { kind, id, name }
@@ -37,10 +38,11 @@ export function OrganizationPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
+      const q = showArchived ? '?archived=true' : '';
       const [dRes, dgRes, eRes] = await Promise.all([
-        api.get('/org/departments'),
-        api.get('/org/designations'),
-        api.get('/org/employees'),
+        api.get(`/org/departments${q}`),
+        api.get(`/org/designations${q}`),
+        api.get('/org/employees?limit=200'),
       ]);
       setDepartments(dRes.data || []);
       setDesignations(dgRes.data || []);
@@ -50,7 +52,7 @@ export function OrganizationPage() {
     } finally {
       setLoading(false);
     }
-  }, [toast]);
+  }, [showArchived, toast]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -120,8 +122,13 @@ export function OrganizationPage() {
   const handleDelete = async () => {
     if (!deleteTarget) return;
     try {
-      await api.del(`/org/${deleteTarget.kind}/${deleteTarget.id}`);
-      toast.success(`Deleted ${deleteTarget.name}`);
+      if (deleteTarget.action === 'restore') {
+        await api.post(`/org/${deleteTarget.kind}/${deleteTarget.id}/restore`);
+        toast.success(`Restored ${deleteTarget.name}`);
+      } else {
+        await api.del(`/org/${deleteTarget.kind}/${deleteTarget.id}`);
+        toast.success(`Archived ${deleteTarget.name}`);
+      }
       setDeleteTarget(null);
       await load();
     } catch (err) {
@@ -145,14 +152,27 @@ export function OrganizationPage() {
         }
       />
 
-      <Tabs
-        active={tab}
-        onChange={setTab}
-        tabs={[
-          { id: 'departments', label: 'Departments', count: departments.length },
-          { id: 'designations', label: 'Designations', count: designations.length },
-        ]}
-      />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Tabs
+          active={tab}
+          onChange={setTab}
+          tabs={[
+            { id: 'departments', label: 'Departments', count: departments.length },
+            { id: 'designations', label: 'Designations', count: designations.length },
+          ]}
+        />
+        {canManage && (
+          <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={showArchived}
+              onChange={(e) => setShowArchived(e.target.checked)}
+              className="rounded border-slate-300 text-teal-700"
+            />
+            Show Archived
+          </label>
+        )}
+      </div>
 
       {loading ? (
         <LoadingState />
@@ -191,14 +211,23 @@ export function OrganizationPage() {
                     >
                       <Pencil className="h-3.5 w-3.5" />
                     </button>
-                    {dept._count.employees === 0 && (
+                    {dept.deletedAt ? (
                       <button
                         type="button"
-                        aria-label={`Delete ${dept.name}`}
-                        onClick={() => setDeleteTarget({ kind: 'departments', id: dept.id, name: dept.name })}
+                        aria-label={`Restore ${dept.name}`}
+                        onClick={() => setDeleteTarget({ kind: 'departments', id: dept.id, name: dept.name, action: 'restore' })}
+                        className="text-emerald-600 hover:text-emerald-800 cursor-pointer"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                      </button>
+                    ) : dept._count.employees === 0 && (
+                      <button
+                        type="button"
+                        aria-label={`Archive ${dept.name}`}
+                        onClick={() => setDeleteTarget({ kind: 'departments', id: dept.id, name: dept.name, action: 'archive' })}
                         className="text-slate-400 hover:text-rose-600 cursor-pointer"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Archive className="h-3.5 w-3.5" />
                       </button>
                     )}
                   </div>
@@ -233,14 +262,23 @@ export function OrganizationPage() {
                           <Button variant="ghost" size="xs" aria-label={`Edit ${dg.title}`} onClick={() => openEditDesig(dg)}>
                             <Pencil className="h-3.5 w-3.5 text-slate-600" />
                           </Button>
-                          {dg._count.employees === 0 && (
+                          {dg.deletedAt ? (
                             <Button
                               variant="ghost"
                               size="xs"
-                              aria-label={`Delete ${dg.title}`}
-                              onClick={() => setDeleteTarget({ kind: 'designations', id: dg.id, name: dg.title })}
+                              aria-label={`Restore ${dg.title}`}
+                              onClick={() => setDeleteTarget({ kind: 'designations', id: dg.id, name: dg.title, action: 'restore' })}
                             >
-                              <Trash2 className="h-3.5 w-3.5 text-rose-600" />
+                              <RotateCcw className="h-3.5 w-3.5 text-emerald-700" />
+                            </Button>
+                          ) : dg._count.employees === 0 && (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              aria-label={`Archive ${dg.title}`}
+                              onClick={() => setDeleteTarget({ kind: 'designations', id: dg.id, name: dg.title, action: 'archive' })}
+                            >
+                              <Archive className="h-3.5 w-3.5 text-rose-600" />
                             </Button>
                           )}
                         </div>
@@ -309,9 +347,15 @@ export function OrganizationPage() {
         open={Boolean(deleteTarget)}
         onClose={() => setDeleteTarget(null)}
         onConfirm={handleDelete}
-        title="Confirm Deletion"
-        message={deleteTarget ? `Permanently delete "${deleteTarget.name}"?` : ''}
-        confirmLabel="Delete"
+        title={deleteTarget?.action === 'restore' ? 'Confirm Restore' : 'Confirm Archive'}
+        message={
+          deleteTarget?.action === 'restore'
+            ? `Restore "${deleteTarget.name}"?`
+            : deleteTarget
+              ? `Archive "${deleteTarget.name}"? You can restore it later from Show Archived.`
+              : ''
+        }
+        confirmLabel={deleteTarget?.action === 'restore' ? 'Restore' : 'Archive'}
       />
     </div>
   );

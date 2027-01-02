@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle } from 'lucide-react';
+import { captureFrontendException } from '../lib/sentry.js';
 
 export class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -13,6 +14,7 @@ export class ErrorBoundary extends React.Component {
 
   componentDidCatch(error, info) {
     console.error('UI ErrorBoundary caught:', error, info);
+    captureFrontendException(error, { componentStack: info?.componentStack });
   }
 
   render() {

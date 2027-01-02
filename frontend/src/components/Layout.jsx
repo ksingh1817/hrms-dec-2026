@@ -38,8 +38,9 @@ const NAV_GROUPS = [
       { to: '/organization', label: 'Organization', icon: Building2, perm: 'departments:read' },
       { to: '/policies', label: 'Policies & Holidays', icon: Settings2, perm: 'policies:read' },
       { to: '/shifts', label: 'Shifts & Rosters', icon: CalendarClock, perm: 'shifts:read' },
-      { to: '/attendance', label: 'Attendance', icon: Clock3, anyOf: ['attendance:read_own', 'attendance:read_all'] },
-      { to: '/leaves', label: 'Leave Management', icon: CalendarOff, anyOf: ['leaves:read_own', 'leaves:read_all'] },
+      { to: '/attendance', label: 'Attendance', icon: Clock3, anyOf: ['attendance:read_own', 'attendance:read_team', 'attendance:read_all'] },
+      { to: '/overtime', label: 'Overtime Approvals', icon: CalendarDays, anyOf: ['attendance:read_own', 'attendance:read_team', 'attendance:read_all', 'payroll:read_all'] },
+      { to: '/leaves', label: 'Leave Management', icon: CalendarOff, anyOf: ['leaves:read_own', 'leaves:read_team', 'leaves:read_all'] },
     ],
   },
   {
@@ -55,6 +56,7 @@ const NAV_GROUPS = [
     title: 'Payroll & Security',
     items: [
       { to: '/payroll', label: 'Payroll', icon: Wallet, anyOf: ['payroll:read_own', 'payroll:read_all'] },
+      { to: '/finance', label: 'Finance & India Tax', icon: CalendarDays, anyOf: ['payroll:read_own', 'payroll:read_all', 'payroll:manage'] },
       { to: '/access', label: 'Roles & Audit', icon: ShieldCheck, anyOf: ['roles:read', 'audit:read'] },
     ],
   },

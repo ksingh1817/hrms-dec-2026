@@ -108,3 +108,45 @@ export const api = {
   put: (path, body) => apiRequest(path, { method: 'PUT', body }),
   del: (path) => apiRequest(path, { method: 'DELETE' }),
 };
+
+export async function downloadAuthenticatedFile(path, fallbackFilename = 'download', { method = 'GET', body } = {}) {
+  const headers = {};
+  const token = getAccessToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+
+  const res = await fetch(path.startsWith('http') ? path : `${API_BASE}${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+
+  if (!res.ok) {
+    let msg = `Download failed (${res.status})`;
+    try {
+      const json = await res.json();
+      if (json?.message) msg = json.message;
+    } catch {
+      // ignore non-JSON error
+    }
+    throw new Error(msg);
+  }
+
+  const blob = await res.blob();
+  const disp = res.headers.get('content-disposition') || '';
+  const match = disp.match(/filename="([^"]+)"/i);
+  const filename = match?.[1] || fallbackFilename;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  return { filename, batchCode: res.headers.get('x-batch-code'), documentNumber: res.headers.get('x-document-number') };
+}
+
+export function getApiBase() {
+  return API_BASE;
+}

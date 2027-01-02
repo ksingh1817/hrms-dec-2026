@@ -1,7 +1,9 @@
-import { Router } from 'express';
+import express from 'express';
+import swaggerUiDist from 'swagger-ui-dist';
 import { buildOpenApiSpec } from './openapi.js';
 
-const router = Router();
+const router = express.Router();
+const swaggerAssetsPath = swaggerUiDist.getAbsoluteFSPath();
 
 router.get('/openapi.json', (req, res) => {
   const proto = req.get('x-forwarded-proto') || req.protocol;
@@ -10,11 +12,33 @@ router.get('/openapi.json', (req, res) => {
   res.json(buildOpenApiSpec(serverUrl));
 });
 
+router.use(
+  '/assets',
+  express.static(swaggerAssetsPath, {
+    index: false,
+    maxAge: '1d',
+  })
+);
+
+router.get('/swagger-init.js', (_req, res) => {
+  res.type('application/javascript').send(`window.addEventListener('DOMContentLoaded', function () {
+  window.ui = SwaggerUIBundle({
+    url: '/api/docs/openapi.json',
+    dom_id: '#swagger-ui',
+    deepLinking: true,
+    persistAuthorization: true,
+    filter: true,
+    docExpansion: 'list',
+    tryItOutEnabled: true,
+  });
+});
+`);
+});
+
 router.get('/', (_req, res) => {
-  // Relax Helmet CSP strictly for Swagger UI CDN assets & inline boot script
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com; img-src 'self' data: https://unpkg.com; connect-src 'self' https: http:;"
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https: http:;"
   );
 
   res.type('html').send(`<!doctype html>
@@ -23,7 +47,7 @@ router.get('/', (_req, res) => {
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Meridian HRMS — Swagger API Docs</title>
-    <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
+    <link rel="stylesheet" href="/api/docs/assets/swagger-ui.css" />
     <style>
       body { margin: 0; background: #f8fafc; }
       .swagger-ui .topbar { background: #0f172a; }
@@ -32,18 +56,8 @@ router.get('/', (_req, res) => {
   </head>
   <body>
     <div id="swagger-ui"></div>
-    <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
-    <script>
-      window.ui = SwaggerUIBundle({
-        url: '/api/docs/openapi.json',
-        dom_id: '#swagger-ui',
-        deepLinking: true,
-        persistAuthorization: true,
-        filter: true,
-        docExpansion: 'list',
-        tryItOutEnabled: true,
-      });
-    </script>
+    <script src="/api/docs/assets/swagger-ui-bundle.js"></script>
+    <script src="/api/docs/swagger-init.js"></script>
   </body>
 </html>`);
 });

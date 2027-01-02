@@ -68,6 +68,7 @@ export function sanitizeEmployee(emp, viewer) {
     emergencyContactPhone,
     salaries,
     offboardingCase,
+    offboardingCases,
     ...publicFields
   } = emp;
 
@@ -92,6 +93,23 @@ export async function nextEmployeeCode(tx = prisma) {
     }
   }
   return `EMP-${maxNum + 1}`;
+}
+
+export async function nextOvertimeRequestNumber(year, tx = prisma) {
+  const prefix = `OT-${year}-`;
+  const rows = await tx.overtimeRequest.findMany({
+    where: { requestNumber: { startsWith: prefix } },
+    select: { requestNumber: true },
+    orderBy: { createdAt: 'desc' },
+    take: 50,
+  });
+  let maxNum = 0;
+  for (const r of rows) {
+    const part = String(r.requestNumber || '').slice(prefix.length);
+    const n = Number(part);
+    if (Number.isFinite(n) && n > maxNum) maxNum = n;
+  }
+  return `${prefix}${String(maxNum + 1).padStart(4, '0')}`;
 }
 
 export async function nextLeaveRequestNumber(year, tx = prisma) {

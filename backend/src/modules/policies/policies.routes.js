@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma } from '../../config/prisma.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/AppError.js';
-import { toUtcDateOnly } from '../../utils/dates.js';
+import { computePayrollPeriod, toUtcDateOnly } from '../../utils/dates.js';
 import { getActivePolicy } from '../../utils/policyHelper.js';
 import { recordAuditLog } from '../../utils/audit.js';
 import { authenticate } from '../../middleware/auth.js';
@@ -28,6 +28,8 @@ const policyBodySchema = z.object({
   overtimeEnabled: z.boolean().optional(),
   overtimeMinMinutes: z.number().int().min(0).max(240).optional(),
   overtimeRateMultiplier: z.number().min(1).max(5).optional(),
+  overtimeWeekendMultiplier: z.number().min(1).max(5).optional(),
+  overtimeRequireHrApproval: z.boolean().optional(),
   leaveYearStartMonth: z.number().int().min(1).max(12).optional(),
   allowOverdrawnLeaves: z.boolean().optional(),
   maxOverdrawnDays: z.number().min(0).max(60).optional(),
@@ -54,6 +56,106 @@ router.get(
     const policy = await getActivePolicy();
     if (!policy) throw AppError.notFound('No active company policy configured');
     res.json({ success: true, data: policy });
+  })
+);
+
+router.get(
+  '/payroll-window',
+  requirePermission('policies:read'),
+  asyncHandler(async (req, res) => {
+    const now = new Date();
+    const month = Number(req.query.month || now.getUTCMonth() + 1);
+    const year = Number(req.query.year || now.getUTCFullYear());
+    const policy = await getActivePolicy();
+    res.json({
+      success: true,
+      data: computePayrollPeriod(month, year, policy),
+    });
+  })
+);
+
+router.get(
+  '/holidays/optional',
+  requirePermission('policies:read'),
+  asyncHandler(async (req, res) => {
+    const year = Number(req.query.year || new Date().getUTCFullYear());
+    const policy = await getActivePolicy();
+    const optionalHolidays = await prisma.publicHoliday.findMany({
+      where: {
+        isOptional: true,
+        ...(policy ? { policyId: policy.id } : {}),
+        date: { gte: new Date(Date.UTC(year, 0, 1)), lte: new Date(Date.UTC(year, 11, 31)) },
+      },
+      orderBy: { date: 'asc' },
+    });
+    const selections = req.user.employeeId
+      ? await prisma.optionalHolidaySelection.findMany({
+          where: { employeeId: req.user.employeeId, year },
+          select: { holidayId: true, createdAt: true },
+        })
+      : [];
+    const selectedSet = new Set(selections.map((s) => s.holidayId));
+    res.json({
+      success: true,
+      data: optionalHolidays.map((h) => ({
+        ...h,
+        optedIn: selectedSet.has(h.id),
+      })),
+    });
+  })
+);
+
+router.post(
+  '/holidays/:id/opt-in',
+  requirePermission('policies:read'),
+  asyncHandler(async (req, res) => {
+    if (!req.user.employeeId) {
+      throw AppError.badRequest('No employee profile linked to this account');
+    }
+    const holiday = await prisma.publicHoliday.findUnique({ where: { id: req.params.id } });
+    if (!holiday || !holiday.isOptional) {
+      throw AppError.notFound('Optional holiday not found');
+    }
+    const year = holiday.date.getUTCFullYear();
+    const selection = await prisma.optionalHolidaySelection.upsert({
+      where: {
+        employeeId_holidayId_year: { employeeId: req.user.employeeId, holidayId: holiday.id, year },
+      },
+      update: {},
+      create: { employeeId: req.user.employeeId, holidayId: holiday.id, year },
+    });
+    await recordAuditLog({
+      req,
+      action: 'OPTIONAL_HOLIDAY_OPT_IN',
+      entityType: 'OptionalHolidaySelection',
+      entityId: selection.id,
+      summary: `Opted into optional holiday "${holiday.name}" (${year}).`,
+    });
+    res.status(201).json({ success: true, data: selection });
+  })
+);
+
+router.delete(
+  '/holidays/:id/opt-in',
+  requirePermission('policies:read'),
+  asyncHandler(async (req, res) => {
+    if (!req.user.employeeId) {
+      throw AppError.badRequest('No employee profile linked to this account');
+    }
+    const holiday = await prisma.publicHoliday.findUnique({ where: { id: req.params.id } });
+    if (!holiday) throw AppError.notFound('Optional holiday not found');
+    const year = holiday.date.getUTCFullYear();
+    await prisma.optionalHolidaySelection.deleteMany({
+      where: { employeeId: req.user.employeeId, holidayId: holiday.id, year },
+    });
+    await recordAuditLog({
+      req,
+      action: 'OPTIONAL_HOLIDAY_OPT_OUT',
+      entityType: 'OptionalHolidaySelection',
+      entityId: holiday.id,
+      summary: `Opted out of optional holiday "${holiday.name}" (${year}).`,
+    });
+    res.json({ success: true, message: 'Optional holiday selection removed' });
   })
 );
 

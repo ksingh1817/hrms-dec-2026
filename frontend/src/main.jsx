@@ -5,7 +5,10 @@ import App from './App.jsx';
 import { AuthProvider } from './lib/auth.jsx';
 import { ToastProvider } from './components/ui.jsx';
 import { ErrorBoundary } from './components/ErrorBoundary.jsx';
+import { initFrontendSentry } from './lib/sentry.js';
 import './index.css';
+
+initFrontendSentry();
 
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>

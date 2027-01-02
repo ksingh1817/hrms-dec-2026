@@ -4,7 +4,10 @@ import { prisma } from '../../config/prisma.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/AppError.js';
 import { toUtcDateOnly } from '../../utils/dates.js';
+import { buildPaginationMeta, parsePagination } from '../../utils/pagination.js';
+import { buildSoftDeleteWhere, restoreData, softDeleteData } from '../../utils/softDelete.js';
 import { recordAuditLog } from '../../utils/audit.js';
+import { queueEmail } from '../../services/emailService.js';
 import { authenticate } from '../../middleware/auth.js';
 import { hasPermission, requireAnyPermission, requirePermission } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
@@ -63,9 +66,9 @@ router.get(
   requireAnyPermission('assets:read_all', 'assets:manage'),
   asyncHandler(async (_req, res) => {
     const [byStatus, pendingSubmissions, categories] = await Promise.all([
-      prisma.asset.groupBy({ by: ['status'], _count: { _all: true } }),
+      prisma.asset.groupBy({ by: ['status'], where: { deletedAt: null }, _count: { _all: true } }),
       prisma.assetAllocation.count({ where: { status: 'SUBMISSION_PENDING' } }),
-      prisma.assetCategory.count({ where: { isActive: true } }),
+      prisma.assetCategory.count({ where: { isActive: true, deletedAt: null } }),
     ]);
     const counts = Object.fromEntries(byStatus.map((g) => [g.status, g._count._all]));
     const total = Object.values(counts).reduce((a, b) => a + b, 0);
@@ -89,10 +92,12 @@ router.get(
 router.get(
   '/categories',
   requireAnyPermission('assets:read_own', 'assets:read_all', 'assets:manage'),
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
+    const canManage = hasPermission(req.user, 'assets:manage');
     const list = await prisma.assetCategory.findMany({
+      where: buildSoftDeleteWhere(req.query, canManage),
       orderBy: { name: 'asc' },
-      include: { _count: { select: { assets: true } } },
+      include: { _count: { select: { assets: { where: { deletedAt: null } } } } },
     });
     res.json({ success: true, data: list });
   })
@@ -126,10 +131,39 @@ router.delete(
   '/categories/:id',
   requirePermission('assets:manage'),
   asyncHandler(async (req, res) => {
-    const used = await prisma.asset.count({ where: { categoryId: req.params.id } });
-    if (used > 0) throw AppError.badRequest('Cannot delete category containing assets');
-    await prisma.assetCategory.delete({ where: { id: req.params.id } });
-    res.json({ success: true, message: 'Category deleted' });
+    const used = await prisma.asset.count({ where: { categoryId: req.params.id, deletedAt: null } });
+    if (used > 0) throw AppError.badRequest('Cannot archive category containing active assets');
+    const cat = await prisma.assetCategory.update({
+      where: { id: req.params.id },
+      data: { ...softDeleteData(req.user.id), isActive: false },
+    });
+    await recordAuditLog({
+      req,
+      action: 'ASSET_CATEGORY_ARCHIVED',
+      entityType: 'AssetCategory',
+      entityId: cat.id,
+      summary: `Archived asset category "${cat.name}".`,
+    });
+    res.json({ success: true, message: 'Category archived', data: cat });
+  })
+);
+
+router.post(
+  '/categories/:id/restore',
+  requirePermission('assets:manage'),
+  asyncHandler(async (req, res) => {
+    const cat = await prisma.assetCategory.update({
+      where: { id: req.params.id },
+      data: { ...restoreData(), isActive: true },
+    });
+    await recordAuditLog({
+      req,
+      action: 'ASSET_CATEGORY_RESTORED',
+      entityType: 'AssetCategory',
+      entityId: cat.id,
+      summary: `Restored asset category "${cat.name}".`,
+    });
+    res.json({ success: true, message: 'Category restored', data: cat });
   })
 );
 
@@ -138,7 +172,9 @@ router.get(
   '/',
   requireAnyPermission('assets:read_all', 'assets:manage'),
   asyncHandler(async (req, res) => {
-    const where = {};
+    const canManage = hasPermission(req.user, 'assets:manage');
+    const { page, limit, skip, take } = parsePagination(req.query, 20, 100);
+    const where = { ...buildSoftDeleteWhere(req.query, canManage) };
     if (req.query.status) where.status = String(req.query.status);
     if (req.query.categoryId) where.categoryId = String(req.query.categoryId);
     if (req.query.search) {
@@ -151,20 +187,25 @@ router.get(
       ];
     }
 
-    const assets = await prisma.asset.findMany({
-      where,
-      orderBy: [{ createdAt: 'desc' }],
-      include: {
-        category: true,
-        allocations: {
-          where: { status: { in: ['ALLOCATED', 'ACKNOWLEDGED', 'SUBMISSION_PENDING'] } },
-          take: 1,
-          include: {
-            employee: { select: { id: true, employeeCode: true, firstName: true, lastName: true, email: true } },
+    const [assets, total] = await Promise.all([
+      prisma.asset.findMany({
+        where,
+        skip,
+        take,
+        orderBy: [{ createdAt: 'desc' }],
+        include: {
+          category: true,
+          allocations: {
+            where: { status: { in: ['ALLOCATED', 'ACKNOWLEDGED', 'SUBMISSION_PENDING'] } },
+            take: 1,
+            include: {
+              employee: { select: { id: true, employeeCode: true, firstName: true, lastName: true, email: true } },
+            },
           },
         },
-      },
-    });
+      }),
+      prisma.asset.count({ where }),
+    ]);
 
     res.json({
       success: true,
@@ -172,6 +213,7 @@ router.get(
         ...a,
         activeAllocation: a.allocations[0] || null,
       })),
+      meta: buildPaginationMeta(total, page, limit),
     });
   })
 );
@@ -239,19 +281,42 @@ router.delete(
   '/:id',
   requirePermission('assets:manage'),
   asyncHandler(async (req, res) => {
-    const existing = await prisma.asset.findUnique({
-      where: { id: req.params.id },
-      include: { _count: { select: { allocations: true } } },
-    });
+    const existing = await prisma.asset.findUnique({ where: { id: req.params.id } });
     if (!existing) throw AppError.notFound('Asset not found');
     if (['ALLOCATED', 'RETURN_PENDING'].includes(existing.status)) {
-      throw AppError.badRequest('Cannot delete an allocated asset; accept its submission first');
+      throw AppError.badRequest('Cannot archive an allocated asset; accept its submission first');
     }
-    if (existing._count.allocations > 0) {
-      throw AppError.badRequest('Assets with custody history cannot be deleted; mark status as RETIRED instead');
-    }
-    await prisma.asset.delete({ where: { id: existing.id } });
-    res.json({ success: true, message: 'Asset deleted' });
+    const archived = await prisma.asset.update({
+      where: { id: existing.id },
+      data: { ...softDeleteData(req.user.id), status: 'RETIRED' },
+    });
+    await recordAuditLog({
+      req,
+      action: 'ASSET_ARCHIVED',
+      entityType: 'Asset',
+      entityId: existing.id,
+      summary: `Archived asset ${existing.assetTag} (${existing.name}). Allocation history preserved.`,
+    });
+    res.json({ success: true, message: 'Asset archived', data: archived });
+  })
+);
+
+router.post(
+  '/:id/restore',
+  requirePermission('assets:manage'),
+  asyncHandler(async (req, res) => {
+    const restored = await prisma.asset.update({
+      where: { id: req.params.id },
+      data: { ...restoreData(), status: 'AVAILABLE' },
+    });
+    await recordAuditLog({
+      req,
+      action: 'ASSET_RESTORED',
+      entityType: 'Asset',
+      entityId: restored.id,
+      summary: `Restored archived asset ${restored.assetTag} (${restored.name}).`,
+    });
+    res.json({ success: true, message: 'Asset restored', data: restored });
   })
 );
 
@@ -260,37 +325,45 @@ router.get(
   '/allocations',
   requireAnyPermission('assets:read_own', 'assets:read_all', 'assets:manage'),
   asyncHandler(async (req, res) => {
+    const { page, limit, skip, take } = parsePagination(req.query, 20, 100);
     const canReadAll = hasPermission(req.user, 'assets:read_all') || hasPermission(req.user, 'assets:manage');
     const where = {};
     if (!canReadAll || req.query.scope === 'me') {
-      if (!req.user.employeeId) return res.json({ success: true, data: [] });
+      if (!req.user.employeeId) {
+        return res.json({ success: true, data: [], meta: buildPaginationMeta(0, page, limit) });
+      }
       where.employeeId = req.user.employeeId;
     } else if (req.query.employeeId) {
       where.employeeId = String(req.query.employeeId);
     }
     if (req.query.status) where.status = String(req.query.status);
 
-    const allocations = await prisma.assetAllocation.findMany({
-      where,
-      orderBy: [{ allocatedAt: 'desc' }],
-      include: {
-        asset: { include: { category: true } },
-        employee: {
-          select: {
-            id: true,
-            employeeCode: true,
-            firstName: true,
-            lastName: true,
-            email: true,
-            status: true,
-            department: { select: { name: true } },
+    const [allocations, total] = await Promise.all([
+      prisma.assetAllocation.findMany({
+        where,
+        skip,
+        take,
+        orderBy: [{ allocatedAt: 'desc' }],
+        include: {
+          asset: { include: { category: true } },
+          employee: {
+            select: {
+              id: true,
+              employeeCode: true,
+              firstName: true,
+              lastName: true,
+              email: true,
+              status: true,
+              department: { select: { name: true } },
+            },
           },
+          allocatedBy: { select: { firstName: true, lastName: true } },
+          receivedBy: { select: { firstName: true, lastName: true } },
         },
-        allocatedBy: { select: { firstName: true, lastName: true } },
-        receivedBy: { select: { firstName: true, lastName: true } },
-      },
-    });
-    res.json({ success: true, data: allocations });
+      }),
+      prisma.assetAllocation.count({ where }),
+    ]);
+    res.json({ success: true, data: allocations, meta: buildPaginationMeta(total, page, limit) });
   })
 );
 
@@ -340,6 +413,16 @@ router.post(
       entityId: result.id,
       summary: `Allocated ${result.asset.assetTag} (${result.asset.name}) to ${employee.firstName} ${employee.lastName}.`,
     });
+
+    if (employee.email) {
+      queueEmail({
+        toEmail: employee.email,
+        recipientName: employee.firstName,
+        templateKey: 'asset_allocated',
+        idempotencyKey: `asset-alloc:${result.id}`,
+        data: { assetTag: result.asset.assetTag, assetName: result.asset.name },
+      });
+    }
 
     res.status(201).json({ success: true, data: result });
   })
@@ -478,6 +561,21 @@ router.post(
       entityId: alloc.id,
       summary: `Accepted submission of ${alloc.asset.assetTag} from ${alloc.employee.firstName} ${alloc.employee.lastName} (${returnCondition}${damageFee > 0 ? `, fee: ${damageFee}` : ''}) -> ${derivedStatus}.`,
     });
+
+    if (alloc.employee.email) {
+      queueEmail({
+        toEmail: alloc.employee.email,
+        recipientName: alloc.employee.firstName,
+        templateKey: 'asset_submission_status',
+        idempotencyKey: `asset-sub:${alloc.id}:${finalAllocStatus}`,
+        data: {
+          assetTag: alloc.asset.assetTag,
+          assetName: alloc.asset.name,
+          status: finalAllocStatus,
+          condition: returnCondition,
+        },
+      });
+    }
 
     res.json({ success: true, data: updated });
   })

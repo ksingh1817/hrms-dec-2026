@@ -5,9 +5,11 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/AppError.js';
 import { formatIsoDate, getMonthRangeUtc, toDateOnlyInTimezone, toUtcDateOnly } from '../../utils/dates.js';
 import { evaluateAttendance } from '../../utils/domainLogic.js';
-import { getActivePolicy, resolveEmployeeShift } from '../../utils/policyHelper.js';
-import { assertNotSelfAction, getAccessibleEmployeeIds } from '../../utils/scoping.js';
+import { getActivePolicy, getEmployeeEffectiveHolidays, resolveEmployeeShift } from '../../utils/policyHelper.js';
+import { buildPaginationMeta, parsePagination } from '../../utils/pagination.js';
+import { assertNotSelfAction, getAccessibleEmployeeIds, nextOvertimeRequestNumber } from '../../utils/scoping.js';
 import { recordAuditLog } from '../../utils/audit.js';
+import { queueEmail } from '../../services/emailService.js';
 import { authenticate } from '../../middleware/auth.js';
 import { hasPermission, requireAnyPermission, requirePermission } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
@@ -42,6 +44,80 @@ const regularizationReviewSchema = z.object({
   action: z.enum(['APPROVE', 'REJECT']),
   reviewComment: z.string().max(400).optional().nullable(),
 });
+
+async function maybeCreateOvertimeRequest({ req, employeeId, record, evaluation, policy }) {
+  if (!evaluation?.overtimeMinutes || evaluation.overtimeMinutes <= 0) return null;
+  const existing = await prisma.overtimeRequest.findUnique({
+    where: { employeeId_date: { employeeId, date: record.date } },
+  });
+  if (existing && existing.status !== 'PENDING') return existing;
+
+  const category = evaluation.isHoliday ? 'HOLIDAY' : evaluation.isWeekend ? 'WEEKEND' : 'REGULAR';
+  const rateMultiplier =
+    category === 'REGULAR'
+      ? Number(policy?.overtimeRateMultiplier ?? 1.5)
+      : Number(policy?.overtimeWeekendMultiplier ?? policy?.overtimeRateMultiplier ?? 2.0);
+
+  let saved;
+  if (existing) {
+    saved = await prisma.overtimeRequest.update({
+      where: { id: existing.id },
+      data: {
+        attendanceRecordId: record.id,
+        category,
+        regularMinutes: Math.max(0, evaluation.effectiveMinutes - evaluation.overtimeMinutes),
+        overtimeMinutes: evaluation.overtimeMinutes,
+        rateMultiplier,
+        requiresHrApproval: Boolean(policy?.overtimeRequireHrApproval),
+      },
+    });
+  } else {
+    const requestNumber = await nextOvertimeRequestNumber(record.date.getUTCFullYear());
+    saved = await prisma.overtimeRequest.create({
+      data: {
+        requestNumber,
+        employeeId,
+        attendanceRecordId: record.id,
+        date: record.date,
+        category,
+        regularMinutes: Math.max(0, evaluation.effectiveMinutes - evaluation.overtimeMinutes),
+        overtimeMinutes: evaluation.overtimeMinutes,
+        rateMultiplier,
+        reason: `Auto-detected ${category.toLowerCase()} overtime from attendance`,
+        status: 'PENDING',
+        requiresHrApproval: Boolean(policy?.overtimeRequireHrApproval),
+      },
+    });
+
+    const emp = await prisma.employee.findUnique({
+      where: { id: employeeId },
+      select: { firstName: true, lastName: true, manager: { select: { firstName: true, email: true } } },
+    });
+    if (emp?.manager?.email) {
+      queueEmail({
+        toEmail: emp.manager.email,
+        recipientName: emp.manager.firstName,
+        templateKey: 'overtime_requested',
+        idempotencyKey: `ot-auto:${saved.id}`,
+        data: {
+          employeeName: `${emp.firstName} ${emp.lastName}`,
+          requestNumber: saved.requestNumber,
+          overtimeMinutes: saved.overtimeMinutes,
+          category: saved.category,
+          date: formatIsoDate(record.date),
+        },
+      });
+    }
+    await recordAuditLog({
+      req,
+      action: 'OVERTIME_AUTO_DETECTED',
+      entityType: 'OvertimeRequest',
+      entityId: saved.id,
+      summary: `Auto-created ${saved.requestNumber} (${saved.overtimeMinutes}m ${category}) awaiting approval.`,
+    });
+  }
+  return saved;
+}
 
 router.get(
   '/today',
@@ -130,7 +206,10 @@ router.post(
       throw AppError.conflict('You have already clocked in today');
     }
 
-    const shiftInfo = await resolveEmployeeShift(employeeId, today);
+    const [shiftInfo, holidays] = await Promise.all([
+      resolveEmployeeShift(employeeId, today),
+      getEmployeeEffectiveHolidays(employeeId, policy, today.getUTCFullYear()),
+    ]);
 
     const evaluation = evaluateAttendance({
       date: today,
@@ -138,7 +217,7 @@ router.post(
       clockOut: null,
       shift: shiftInfo.shift,
       policy,
-      holidays: policy?.holidays || [],
+      holidays,
       weekendDaysOverride: shiftInfo.weekendDaysOverride,
     });
 
@@ -214,7 +293,10 @@ router.post(
       throw AppError.badRequest('Please clock in first before clocking out');
     }
 
-    const shiftInfo = await resolveEmployeeShift(employeeId, existing.date);
+    const [shiftInfo, holidays] = await Promise.all([
+      resolveEmployeeShift(employeeId, existing.date),
+      getEmployeeEffectiveHolidays(employeeId, policy, existing.date.getUTCFullYear()),
+    ]);
 
     const evaluation = evaluateAttendance({
       date: existing.date,
@@ -222,7 +304,7 @@ router.post(
       clockOut: now,
       shift: shiftInfo.shift,
       policy,
-      holidays: policy?.holidays || [],
+      holidays,
       weekendDaysOverride: shiftInfo.weekendDaysOverride,
     });
 
@@ -244,7 +326,9 @@ router.post(
       include: { shift: true },
     });
 
-    res.json({ success: true, data: record });
+    const overtimeRequest = await maybeCreateOvertimeRequest({ req, employeeId, record, evaluation, policy });
+
+    res.json({ success: true, data: { ...record, overtimeRequest } });
   })
 );
 
@@ -252,6 +336,7 @@ router.get(
   '/records',
   requireAnyPermission('attendance:read_own', 'attendance:read_team', 'attendance:read_all'),
   asyncHandler(async (req, res) => {
+    const { page, limit, skip, take } = parsePagination(req.query, 30, 200);
     const accessibleIds = await getAccessibleEmployeeIds(
       req.user,
       'attendance:read_all',
@@ -266,7 +351,13 @@ router.get(
     };
 
     if (req.query.scope === 'me') {
-      if (!req.user.employeeId) return res.json({ success: true, data: { records: [], summary: {}, period: { year, month } } });
+      if (!req.user.employeeId) {
+        return res.json({
+          success: true,
+          data: { records: [], summary: {}, period: { year, month } },
+          meta: buildPaginationMeta(0, page, limit),
+        });
+      }
       where.employeeId = req.user.employeeId;
     } else if (accessibleIds !== null) {
       if (req.query.employeeId) {
@@ -284,24 +375,33 @@ router.get(
       where.status = String(req.query.status);
     }
 
-    const records = await prisma.attendanceRecord.findMany({
-      where,
-      orderBy: [{ date: 'desc' }, { employee: { employeeCode: 'asc' } }],
-      include: {
-        employee: {
-          select: {
-            id: true,
-            employeeCode: true,
-            firstName: true,
-            lastName: true,
-            department: { select: { name: true } },
+    const [records, total, summaryRows] = await Promise.all([
+      prisma.attendanceRecord.findMany({
+        where,
+        skip,
+        take,
+        orderBy: [{ date: 'desc' }, { employee: { employeeCode: 'asc' } }],
+        include: {
+          employee: {
+            select: {
+              id: true,
+              employeeCode: true,
+              firstName: true,
+              lastName: true,
+              department: { select: { name: true } },
+            },
           },
+          shift: { select: { id: true, name: true, code: true, startTime: true, endTime: true, color: true } },
         },
-        shift: { select: { id: true, name: true, code: true, startTime: true, endTime: true, color: true } },
-      },
-    });
+      }),
+      prisma.attendanceRecord.count({ where }),
+      prisma.attendanceRecord.findMany({
+        where,
+        select: { status: true, effectiveMinutes: true, lateMinutes: true, overtimeMinutes: true },
+      }),
+    ]);
 
-    const summary = records.reduce(
+    const summary = summaryRows.reduce(
       (acc, r) => {
         acc.total += 1;
         acc[r.status] = (acc[r.status] || 0) + 1;
@@ -313,7 +413,11 @@ router.get(
       { total: 0, totalEffectiveMinutes: 0, totalLateMinutes: 0, totalOvertimeMinutes: 0 }
     );
 
-    res.json({ success: true, data: { records, summary, period: { year, month } } });
+    res.json({
+      success: true,
+      data: { records, summary, period: { year, month } },
+      meta: buildPaginationMeta(total, page, limit),
+    });
   })
 );
 
@@ -336,6 +440,7 @@ router.post(
       getActivePolicy(),
       resolveEmployeeShift(employeeId, date),
     ]);
+    const holidays = await getEmployeeEffectiveHolidays(employeeId, policy, date.getUTCFullYear());
 
     const evaluation = evaluateAttendance({
       date,
@@ -343,7 +448,7 @@ router.post(
       clockOut,
       shift: shiftInfo.shift,
       policy,
-      holidays: policy?.holidays || [],
+      holidays,
       weekendDaysOverride: shiftInfo.weekendDaysOverride,
     });
 
@@ -378,6 +483,8 @@ router.post(
       entityId: record.id,
       summary: `Manually recorded attendance (${record.status}) for ${req.body.date}.`,
     });
+
+    await maybeCreateOvertimeRequest({ req, employeeId, record, evaluation, policy });
 
     res.status(201).json({ success: true, data: record });
   })
@@ -549,6 +656,20 @@ router.post(
       entityId: reg.id,
       summary: `${status} attendance regularization for ${formatIsoDate(reg.date)}.`,
     });
+
+    const regEmp = await prisma.employee.findUnique({
+      where: { id: reg.employeeId },
+      select: { firstName: true, email: true },
+    });
+    if (regEmp?.email) {
+      queueEmail({
+        toEmail: regEmp.email,
+        recipientName: regEmp.firstName,
+        templateKey: 'regularization_decision',
+        idempotencyKey: `reg-dec:${reg.id}:${status}`,
+        data: { date: formatIsoDate(reg.date), status, comment: reviewComment || '' },
+      });
+    }
 
     res.json({ success: true, data: result });
   })

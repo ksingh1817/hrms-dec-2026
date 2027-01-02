@@ -8,6 +8,7 @@ import {
   calculateWorkingDays,
   eachUtcDate,
   formatIsoDate,
+  getLeaveYearForDate,
   getLeaveYearRange,
   isPublicHoliday,
   isWeekendDay,
@@ -24,14 +25,17 @@ import {
 import {
   ensureLeaveQuota,
   getActivePolicy,
+  getEmployeeEffectiveHolidays,
   resolveEmployeeShift,
 } from '../../utils/policyHelper.js';
+import { buildPaginationMeta, parsePagination } from '../../utils/pagination.js';
 import {
   assertNotSelfAction,
   getAccessibleEmployeeIds,
   nextLeaveRequestNumber,
 } from '../../utils/scoping.js';
 import { recordAuditLog } from '../../utils/audit.js';
+import { queueEmail } from '../../services/emailService.js';
 import { authenticate } from '../../middleware/auth.js';
 import { hasPermission, requireAnyPermission, requirePermission } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
@@ -108,9 +112,11 @@ async function recomputeQuotaTotals(tx, employeeId, leaveTypeId, year, policyOve
   const quota = await ensureLeaveQuota(employeeId, leaveType, year, tx);
 
   const { start: yearStart, end: yearEnd } = getLeaveYearRange(year, policy?.leaveYearStartMonth || 1);
-  const shiftInfo = await resolveEmployeeShift(employeeId, yearStart);
+  const [shiftInfo, holidays] = await Promise.all([
+    resolveEmployeeShift(employeeId, yearStart),
+    getEmployeeEffectiveHolidays(employeeId, policy),
+  ]);
   const weekendDays = shiftInfo.weekendDaysOverride || policy?.weekendDays || [0, 6];
-  const holidays = policy?.holidays || [];
 
   const overlapping = await tx.leaveRequest.findMany({
     where: {
@@ -154,9 +160,9 @@ async function recomputeQuotaTotals(tx, employeeId, leaveTypeId, year, policyOve
   });
 }
 
-async function syncLeaveAttendance(tx, lr, policy, shiftInfo) {
+async function syncLeaveAttendance(tx, lr, policy, shiftInfo, holidaysOverride = null) {
   const effectiveWeekends = shiftInfo.weekendDaysOverride || policy?.weekendDays || [0, 6];
-  const holidays = policy?.holidays || [];
+  const holidays = holidaysOverride || (await getEmployeeEffectiveHolidays(lr.employeeId, policy));
   for (const d of eachUtcDate(lr.startDate, lr.endDate)) {
     if (isWeekendDay(d, effectiveWeekends) || isPublicHoliday(d, holidays)) continue;
     await tx.attendanceRecord.upsert({
@@ -237,17 +243,20 @@ router.get(
   '/balances',
   requireAnyPermission('leaves:read_own', 'leaves:read_all'),
   asyncHandler(async (req, res) => {
-    const year = Number(req.query.year || new Date().getUTCFullYear());
     const canReadAll = hasPermission(req.user, 'leaves:read_all');
     const targetEmployeeId =
       canReadAll && req.query.employeeId ? String(req.query.employeeId) : req.user.employeeId;
-
-    if (!targetEmployeeId) return res.json({ success: true, data: { year, balances: [], policy: null } });
 
     const [policy, leaveTypes] = await Promise.all([
       getActivePolicy(),
       prisma.leaveType.findMany({ where: { isActive: true }, orderBy: [{ isPaid: 'desc' }, { name: 'asc' }] }),
     ]);
+    const leaveYearStartMonth = policy?.leaveYearStartMonth || 1;
+    const year = req.query.year
+      ? Number(req.query.year)
+      : getLeaveYearForDate(new Date(), leaveYearStartMonth);
+
+    if (!targetEmployeeId) return res.json({ success: true, data: { year, balances: [], policy: null } });
 
     const balances = [];
     for (const lt of leaveTypes) {
@@ -272,6 +281,7 @@ router.get(
               allowOverdrawnLeaves: policy.allowOverdrawnLeaves,
               maxOverdrawnDays: policy.maxOverdrawnDays,
               weekendDays: policy.weekendDays,
+              leaveYearStartMonth,
             }
           : null,
         balances,
@@ -285,14 +295,15 @@ router.get(
   '/quotas',
   requirePermission('leaves:read_all'),
   asyncHandler(async (req, res) => {
-    const year = Number(req.query.year || new Date().getUTCFullYear());
+    const policy = await getActivePolicy();
+    const year = req.query.year
+      ? Number(req.query.year)
+      : getLeaveYearForDate(new Date(), policy?.leaveYearStartMonth || 1);
     const where = { year };
     if (req.query.employeeId) where.employeeId = String(req.query.employeeId);
     if (req.query.leaveTypeId) where.leaveTypeId = String(req.query.leaveTypeId);
 
-    const [policy, quotas] = await Promise.all([
-      getActivePolicy(),
-      prisma.leaveQuota.findMany({
+    const quotas = await prisma.leaveQuota.findMany({
         where,
         orderBy: [{ employee: { employeeCode: 'asc' } }, { leaveType: { name: 'asc' } }],
         include: {
@@ -307,8 +318,7 @@ router.get(
           },
           leaveType: true,
         },
-      }),
-    ]);
+      });
 
     res.json({
       success: true,
@@ -439,15 +449,17 @@ router.post(
     if (!leaveType) throw AppError.notFound('Leave type not found');
 
     const effectiveWeekends = shiftInfo.weekendDaysOverride || policy?.weekendDays || [0, 6];
+    const effectiveHolidays = await getEmployeeEffectiveHolidays(targetEmpId, policy);
     const calc = calculateWorkingDays({
       startDate: start,
       endDate: end,
       weekendDays: effectiveWeekends,
-      holidays: policy?.holidays || [],
+      holidays: effectiveHolidays,
       isHalfDay,
     });
 
-    const quota = await ensureLeaveQuota(targetEmpId, leaveType, start.getUTCFullYear());
+    const leaveYear = getLeaveYearForDate(start, policy?.leaveYearStartMonth || 1);
+    const quota = await ensureLeaveQuota(targetEmpId, leaveType, leaveYear);
     const balance = computeLeaveBalance(quota, leaveType, policy);
     const eligibility = evaluateLeaveApplication({
       balance,
@@ -473,6 +485,7 @@ router.get(
   '/requests',
   requireAnyPermission('leaves:read_own', 'leaves:read_team', 'leaves:read_all', 'leaves:approve'),
   asyncHandler(async (req, res) => {
+    const { page, limit, skip, take } = parsePagination(req.query, 20, 100);
     const accessibleIds = await getAccessibleEmployeeIds(
       req.user,
       'leaves:read_all',
@@ -481,7 +494,9 @@ router.get(
     const where = {};
 
     if (req.query.scope === 'me') {
-      if (!req.user.employeeId) return res.json({ success: true, data: [] });
+      if (!req.user.employeeId) {
+        return res.json({ success: true, data: [], meta: buildPaginationMeta(0, page, limit) });
+      }
       where.employeeId = req.user.employeeId;
     } else if (accessibleIds !== null) {
       if (req.query.employeeId) {
@@ -498,30 +513,35 @@ router.get(
     if (req.query.status) where.status = String(req.query.status);
     if (req.query.leaveTypeId) where.leaveTypeId = String(req.query.leaveTypeId);
 
-    const requests = await prisma.leaveRequest.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      include: {
-        employee: {
-          select: {
-            id: true,
-            employeeCode: true,
-            firstName: true,
-            lastName: true,
-            email: true,
-            department: { select: { name: true } },
+    const [requests, total] = await Promise.all([
+      prisma.leaveRequest.findMany({
+        where,
+        skip,
+        take,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          employee: {
+            select: {
+              id: true,
+              employeeCode: true,
+              firstName: true,
+              lastName: true,
+              email: true,
+              department: { select: { name: true } },
+            },
+          },
+          leaveType: true,
+          reviewedBy: { select: { id: true, firstName: true, lastName: true } },
+          logs: {
+            orderBy: { createdAt: 'asc' },
+            include: { actor: { select: { email: true } } },
           },
         },
-        leaveType: true,
-        reviewedBy: { select: { id: true, firstName: true, lastName: true } },
-        logs: {
-          orderBy: { createdAt: 'asc' },
-          include: { actor: { select: { email: true } } },
-        },
-      },
-    });
+      }),
+      prisma.leaveRequest.count({ where }),
+    ]);
 
-    res.json({ success: true, data: requests });
+    res.json({ success: true, data: requests, meta: buildPaginationMeta(total, page, limit) });
   })
 );
 
@@ -597,11 +617,12 @@ router.post(
     }
 
     const effectiveWeekends = shiftInfo.weekendDaysOverride || policy?.weekendDays || [0, 6];
+    const effectiveHolidays = await getEmployeeEffectiveHolidays(employeeId, policy);
     const calc = calculateWorkingDays({
       startDate,
       endDate,
       weekendDays: effectiveWeekends,
-      holidays: policy?.holidays || [],
+      holidays: effectiveHolidays,
       isHalfDay: req.body.isHalfDay,
     });
 
@@ -611,7 +632,9 @@ router.post(
       );
     }
 
-    const year = startDate.getUTCFullYear();
+    const leaveYearStartMonth = policy?.leaveYearStartMonth || 1;
+    const year = getLeaveYearForDate(startDate, leaveYearStartMonth);
+    const endLeaveYear = getLeaveYearForDate(endDate, leaveYearStartMonth);
     const quota = await ensureLeaveQuota(employeeId, leaveType, year);
     const balance = computeLeaveBalance(quota, leaveType, policy);
     const eligibility = evaluateLeaveApplication({
@@ -660,9 +683,9 @@ router.post(
         },
       });
 
-      await recomputeQuotaTotals(tx, employeeId, leaveType.id, startDate.getUTCFullYear(), policy);
-      if (endDate.getUTCFullYear() !== startDate.getUTCFullYear()) {
-        await recomputeQuotaTotals(tx, employeeId, leaveType.id, endDate.getUTCFullYear(), policy);
+      await recomputeQuotaTotals(tx, employeeId, leaveType.id, year, policy);
+      if (endLeaveYear !== year) {
+        await recomputeQuotaTotals(tx, employeeId, leaveType.id, endLeaveYear, policy);
       }
       return lr;
     });
@@ -674,6 +697,29 @@ router.post(
       entityId: created.id,
       summary: `${employee.firstName} ${employee.lastName} applied for ${calc.workingDays}d ${leaveType.name}${eligibility.overdrawnDays > 0 ? ` (${eligibility.overdrawnDays}d overdrawn)` : ''}.`,
     });
+
+    if (employee.managerId) {
+      const mgr = await prisma.employee.findUnique({
+        where: { id: employee.managerId },
+        select: { firstName: true, email: true },
+      });
+      if (mgr?.email) {
+        queueEmail({
+          toEmail: mgr.email,
+          recipientName: mgr.firstName,
+          templateKey: 'leave_applied',
+          idempotencyKey: `leave-applied:${created.id}`,
+          data: {
+            employeeName: `${employee.firstName} ${employee.lastName}`,
+            leaveTypeName: leaveType.name,
+            requestNumber: created.requestNumber,
+            totalDays: calc.workingDays,
+            startDate: formatIsoDate(startDate),
+            endDate: formatIsoDate(endDate),
+          },
+        });
+      }
+    }
 
     res.status(201).json({ success: true, data: created });
   })
@@ -734,9 +780,11 @@ router.post(
       });
 
       await syncLeaveAttendance(tx, lr, policy, shiftInfo);
-      await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, lr.startDate.getUTCFullYear(), policy);
-      if (lr.endDate.getUTCFullYear() !== lr.startDate.getUTCFullYear()) {
-        await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, lr.endDate.getUTCFullYear(), policy);
+      const startLY = getLeaveYearForDate(lr.startDate, policy?.leaveYearStartMonth || 1);
+      const endLY = getLeaveYearForDate(lr.endDate, policy?.leaveYearStartMonth || 1);
+      await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, startLY, policy);
+      if (endLY !== startLY) {
+        await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, endLY, policy);
       }
       return rec;
     });
@@ -748,6 +796,23 @@ router.post(
       entityId: lr.id,
       summary: `Approved ${lr.requestNumber} (${lr.totalDays}d ${lr.leaveType.name}) for ${lr.employee.firstName} ${lr.employee.lastName}.`,
     });
+
+    if (lr.employee.email) {
+      queueEmail({
+        toEmail: lr.employee.email,
+        recipientName: lr.employee.firstName,
+        templateKey: 'leave_decision',
+        idempotencyKey: `leave-dec:${lr.id}:APPROVED`,
+        data: {
+          requestNumber: lr.requestNumber,
+          leaveTypeName: lr.leaveType.name,
+          status: 'APPROVED',
+          startDate: formatIsoDate(lr.startDate),
+          endDate: formatIsoDate(lr.endDate),
+          comment: req.body.reviewComment || '',
+        },
+      });
+    }
 
     res.json({ success: true, data: updated });
   })
@@ -802,7 +867,13 @@ router.post(
         },
       });
 
-      await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, lr.startDate.getUTCFullYear());
+      const pol = await getActivePolicy();
+      const startLY = getLeaveYearForDate(lr.startDate, pol?.leaveYearStartMonth || 1);
+      const endLY = getLeaveYearForDate(lr.endDate, pol?.leaveYearStartMonth || 1);
+      await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, startLY, pol);
+      if (endLY !== startLY) {
+        await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, endLY, pol);
+      }
       return rec;
     });
 
@@ -813,6 +884,23 @@ router.post(
       entityId: lr.id,
       summary: `Rejected ${lr.requestNumber} for ${lr.employee.firstName} ${lr.employee.lastName}.`,
     });
+
+    if (lr.employee.email) {
+      queueEmail({
+        toEmail: lr.employee.email,
+        recipientName: lr.employee.firstName,
+        templateKey: 'leave_decision',
+        idempotencyKey: `leave-dec:${lr.id}:REJECTED`,
+        data: {
+          requestNumber: lr.requestNumber,
+          leaveTypeName: lr.leaveType.name,
+          status: 'REJECTED',
+          startDate: formatIsoDate(lr.startDate),
+          endDate: formatIsoDate(lr.endDate),
+          comment: req.body.reviewComment || '',
+        },
+      });
+    }
 
     res.json({ success: true, data: updated });
   })
@@ -861,9 +949,12 @@ router.post(
       });
 
       await revertLeaveAttendance(tx, lr);
-      await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, lr.startDate.getUTCFullYear());
-      if (lr.endDate.getUTCFullYear() !== lr.startDate.getUTCFullYear()) {
-        await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, lr.endDate.getUTCFullYear());
+      const pol = await getActivePolicy();
+      const startLY = getLeaveYearForDate(lr.startDate, pol?.leaveYearStartMonth || 1);
+      const endLY = getLeaveYearForDate(lr.endDate, pol?.leaveYearStartMonth || 1);
+      await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, startLY, pol);
+      if (endLY !== startLY) {
+        await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, endLY, pol);
       }
       return rec;
     });

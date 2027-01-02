@@ -3,10 +3,13 @@ import { z } from 'zod';
 import { prisma } from '../../config/prisma.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/AppError.js';
-import { calculateClippedWorkingDays, calculateWorkingDays, getMonthRangeUtc, round2, toUtcDateOnly } from '../../utils/dates.js';
-import { computePayslipBreakdown } from '../../utils/domainLogic.js';
-import { getActivePolicy, resolveEmployeeShift } from '../../utils/policyHelper.js';
+import { calculateClippedWorkingDays, calculateWorkingDays, computePayrollPeriod, round2, toUtcDateOnly } from '../../utils/dates.js';
+import { computeApprovedOvertimePay, computePayslipBreakdown } from '../../utils/domainLogic.js';
+import { DEFAULT_INDIA_TAX_CONFIG_FY2627, calculateIndiaStatutory } from '../../services/indiaPayrollEngine.js';
+import { getActivePolicy, getEmployeeEffectiveHolidays, resolveEmployeeShift } from '../../utils/policyHelper.js';
+import { buildPaginationMeta, parsePagination } from '../../utils/pagination.js';
 import { recordAuditLog } from '../../utils/audit.js';
+import { queueEmail } from '../../services/emailService.js';
 import { authenticate } from '../../middleware/auth.js';
 import { hasPermission, requireAnyPermission, requirePermission } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
@@ -39,6 +42,7 @@ const employeeSalarySchema = z.object({
 const runPayrollSchema = z.object({
   month: z.number().int().min(1).max(12),
   year: z.number().int().min(2020).max(2100),
+  applyIndiaTax: z.boolean().optional(),
   notes: z.string().max(400).optional().nullable(),
 });
 
@@ -141,16 +145,32 @@ router.post(
 router.get(
   '/runs',
   requirePermission('payroll:read_all'),
-  asyncHandler(async (_req, res) => {
-    const runs = await prisma.payrollRun.findMany({
-      orderBy: [{ year: 'desc' }, { month: 'desc' }],
-      include: {
-        processedBy: { select: { firstName: true, lastName: true } },
-        approvedBy: { select: { firstName: true, lastName: true } },
-        _count: { select: { payslips: true } },
-      },
+  asyncHandler(async (req, res) => {
+    const { page, limit, skip, take } = parsePagination(req.query, 20, 100);
+    const [runs, total, policy] = await Promise.all([
+      prisma.payrollRun.findMany({
+        skip,
+        take,
+        orderBy: [{ year: 'desc' }, { month: 'desc' }],
+        include: {
+          processedBy: { select: { firstName: true, lastName: true } },
+          approvedBy: { select: { firstName: true, lastName: true } },
+          _count: { select: { payslips: true } },
+        },
+      }),
+      prisma.payrollRun.count(),
+      getActivePolicy(),
+    ]);
+    const now = new Date();
+    res.json({
+      success: true,
+      data: runs.map((r) => ({
+        ...r,
+        schedule: computePayrollPeriod(r.month, r.year, policy),
+      })),
+      meta: buildPaginationMeta(total, page, limit),
+      currentWindow: computePayrollPeriod(now.getUTCMonth() + 1, now.getUTCFullYear(), policy),
     });
-    res.json({ success: true, data: runs });
   })
 );
 
@@ -189,26 +209,31 @@ router.post(
   requirePermission('payroll:manage'),
   validate({ body: runPayrollSchema }),
   asyncHandler(async (req, res) => {
-    const { month, year, notes } = req.body;
+    const { month, year, notes, applyIndiaTax } = req.body;
     const existing = await prisma.payrollRun.findUnique({ where: { month_year: { month, year } } });
     if (existing) {
       throw AppError.conflict(`Payroll run for ${year}-${String(month).padStart(2, '0')} already exists`);
     }
 
-    const { periodStart, periodEnd } = getMonthRangeUtc(year, month);
-    const [policy, employees] = await Promise.all([
+    const financialYear = month >= 4 ? `${year}-${String((year + 1) % 100).padStart(2, '0')}` : `${year - 1}-${String(year % 100).padStart(2, '0')}`;
+    const [policy, employees, indiaTaxConfig] = await Promise.all([
       getActivePolicy(),
       prisma.employee.findMany({
-        where: { status: { in: ['ACTIVE', 'ON_LEAVE', 'NOTICE_PERIOD'] } },
+        where: { deletedAt: null, status: { in: ['ACTIVE', 'ON_LEAVE', 'NOTICE_PERIOD'] } },
         include: {
           salaries: {
             where: { isActive: true },
             take: 1,
             include: { components: { include: { component: true } } },
           },
+          taxProfiles: { where: { financialYear }, take: 1 },
         },
       }),
+      prisma.indiaTaxConfig.findFirst({ where: { financialYear, isActive: true } }),
     ]);
+    const useIndiaTax = applyIndiaTax ?? (String(policy?.currency || '').toUpperCase() === 'INR' || Boolean(indiaTaxConfig));
+    const effectiveTaxConfig = indiaTaxConfig || DEFAULT_INDIA_TAX_CONFIG_FY2627;
+    const { periodStart, periodEnd } = computePayrollPeriod(month, year, policy);
 
     const runCode = `PR-${year}-${String(month).padStart(2, '0')}`;
 
@@ -230,14 +255,18 @@ router.post(
       let totalDeductions = 0;
       let totalNet = 0;
       let employeeCount = 0;
+      let unapprovedOvertimeSkippedMinutes = 0;
+      let unapprovedOvertimeSkippedCount = 0;
 
       for (const emp of employees) {
         const activeSalary = emp.salaries[0];
         if (!activeSalary) continue;
 
-        const shiftInfo = await resolveEmployeeShift(emp.id, periodStart);
+        const [shiftInfo, holidays] = await Promise.all([
+          resolveEmployeeShift(emp.id, periodStart),
+          getEmployeeEffectiveHolidays(emp.id, policy, year),
+        ]);
         const weekendDays = shiftInfo.weekendDaysOverride || policy?.weekendDays || [0, 6];
-        const holidays = policy?.holidays || [];
         const workCal = calculateWorkingDays({
           startDate: periodStart,
           endDate: periodEnd,
@@ -258,8 +287,11 @@ router.post(
                 holidays,
               }).workingDays;
 
-        const [attendance, approvedLeaves, assetFeesAgg] = await Promise.all([
+        const [attendance, overtimeRequests, approvedLeaves, assetFeesAgg, variablePayRows, approvedExpenses, activeLoans] = await Promise.all([
           tx.attendanceRecord.findMany({
+            where: { employeeId: emp.id, date: { gte: periodStart, lte: periodEnd } },
+          }),
+          tx.overtimeRequest.findMany({
             where: { employeeId: emp.id, date: { gte: periodStart, lte: periodEnd } },
           }),
           tx.leaveRequest.findMany({
@@ -275,9 +307,38 @@ router.post(
             where: { employeeId: emp.id, damageFee: { gt: 0 }, payrollDeductionApplied: false },
             _sum: { damageFee: true },
           }),
+          tx.variablePayItem.findMany({
+            where: { employeeId: emp.id, month, year, status: 'APPROVED', payrollRunId: null },
+          }),
+          tx.expenseClaim.findMany({
+            where: { employeeId: emp.id, status: 'APPROVED', payrollRunId: null },
+          }),
+          tx.employeeLoan.findMany({
+            where: { employeeId: emp.id, status: 'ACTIVE', outstandingBalance: { gt: 0 } },
+          }),
         ]);
 
-        const overtimeMinutes = attendance.reduce((sum, r) => sum + (r.overtimeMinutes || 0), 0);
+        const variablePayTotal = round2(variablePayRows.reduce((s, v) => s + Number(v.amount || 0), 0));
+        const taxableVariablePay = round2(variablePayRows.filter((v) => v.isTaxable).reduce((s, v) => s + Number(v.amount || 0), 0));
+        const reimbursementTotal = round2(approvedExpenses.reduce((s, c) => s + Number(c.amount || 0), 0));
+        const loanDeduction = round2(
+          activeLoans.reduce((s, ln) => s + Math.min(Number(ln.monthlyInstallment || 0), Number(ln.outstandingBalance || 0)), 0)
+        );
+
+        // Sec 13 Gate: ONLY APPROVED OvertimeRequests enter payable payroll!
+        const approvedOt = overtimeRequests.filter((ot) => ot.status === 'APPROVED');
+        const unapprovedOt = overtimeRequests.filter((ot) => ['PENDING', 'MANAGER_APPROVED'].includes(ot.status));
+        if (unapprovedOt.length > 0) {
+          unapprovedOvertimeSkippedCount += unapprovedOt.length;
+          unapprovedOvertimeSkippedMinutes += unapprovedOt.reduce((sum, ot) => sum + (ot.overtimeMinutes || 0), 0);
+        }
+        const dailyRateForOt = activeSalary.baseSalary / Math.max(1, workCal.workingDays);
+        const hourlyRateForOt = dailyRateForOt / Math.max(1, Number(policy?.workHoursPerDay || 8));
+        const { approvedMinutes: overtimeMinutes, overtimePay: overtimePayOverride } = computeApprovedOvertimePay(
+          approvedOt,
+          hourlyRateForOt,
+          policy?.overtimeRateMultiplier || 1.5
+        );
         // Count unexcused ABSENT & HALF_DAY records (excluding SYSTEM leave markers)
         const absentDays = attendance.reduce((sum, r) => {
           if (r.status === 'ABSENT') return sum + 1;
@@ -316,6 +377,26 @@ router.post(
           activeWorkingDays - paidLeaveDays - unpaidLeaveDays - overdrawnLeaveDays - absentDays
         );
 
+        const baseEarningsEst = activeSalary.baseSalary + activeSalary.components
+          .filter((c) => c.component.type === 'EARNING')
+          .reduce(
+            (sum, c) =>
+              sum +
+              (c.component.calculationType === 'PERCENT_OF_BASIC'
+                ? (activeSalary.baseSalary * Number(c.value || 0)) / 100
+                : Number(c.value || 0)),
+            0
+          );
+        const indiaStatutory = useIndiaTax
+          ? calculateIndiaStatutory({
+              monthlyBase: activeSalary.baseSalary,
+              monthlyGross: baseEarningsEst + overtimePayOverride + taxableVariablePay,
+              annualTaxableGross: baseEarningsEst * 12 + overtimePayOverride + taxableVariablePay,
+              config: effectiveTaxConfig,
+              profile: emp.taxProfiles?.[0] || {},
+            })
+          : null;
+
         const calc = computePayslipBreakdown({
           baseSalary: activeSalary.baseSalary,
           components: activeSalary.components,
@@ -327,10 +408,34 @@ router.post(
           absentDays,
           overdrawnLeaveDays,
           overtimeMinutes,
+          overtimePayOverride,
+          variablePayTotal,
+          reimbursementTotal,
+          loanDeduction,
+          indiaStatutory,
           assetDamageFee,
           workHoursPerDay: policy?.workHoursPerDay || 8,
           overtimeRateMultiplier: policy?.overtimeRateMultiplier || 1.5,
         });
+
+        if (approvedOt.length > 0) {
+          await tx.overtimeRequest.updateMany({
+            where: { id: { in: approvedOt.map((ot) => ot.id) } },
+            data: { payrollRunId: createdRun.id },
+          });
+        }
+        if (variablePayRows.length > 0) {
+          await tx.variablePayItem.updateMany({
+            where: { id: { in: variablePayRows.map((v) => v.id) } },
+            data: { payrollRunId: createdRun.id },
+          });
+        }
+        if (approvedExpenses.length > 0) {
+          await tx.expenseClaim.updateMany({
+            where: { id: { in: approvedExpenses.map((e) => e.id) } },
+            data: { payrollRunId: createdRun.id },
+          });
+        }
 
         employeeCount += 1;
         totalGross += calc.grossEarnings;
@@ -355,6 +460,16 @@ router.post(
           totalGross: round2(totalGross),
           totalDeductions: round2(totalDeductions),
           totalNet: round2(totalNet),
+          ...(unapprovedOvertimeSkippedCount > 0
+            ? {
+                notes: [
+                  notes,
+                  `Skipped ${unapprovedOvertimeSkippedCount} unapproved OT request(s) (${unapprovedOvertimeSkippedMinutes}m).`,
+                ]
+                  .filter(Boolean)
+                  .join(' | '),
+              }
+            : {}),
         },
         include: { payslips: { include: { employee: { select: { firstName: true, lastName: true, employeeCode: true } } } } },
       });
@@ -424,6 +539,47 @@ router.post(
           data: { payrollDeductionApplied: true },
         });
       }
+      // Mark variable pay & expense claims paid and record loan EMI repayments
+      await tx.variablePayItem.updateMany({
+        where: { payrollRunId: run.id },
+        data: { status: 'PAID' },
+      });
+      await tx.expenseClaim.updateMany({
+        where: { payrollRunId: run.id },
+        data: { status: 'PAID', reimbursedAt: new Date() },
+      });
+      const loanSlipIds = slips
+        .filter((s) => Array.isArray(s.deductionsBreakdown) && s.deductionsBreakdown.some((d) => d.code === 'LOAN_EMI'))
+        .map((s) => s.employeeId);
+      if (loanSlipIds.length > 0) {
+        const activeLoans = await tx.employeeLoan.findMany({
+          where: { employeeId: { in: loanSlipIds }, status: 'ACTIVE', outstandingBalance: { gt: 0 } },
+        });
+        for (const ln of activeLoans) {
+          const payAmt = round2(Math.min(ln.monthlyInstallment, ln.outstandingBalance));
+          const remaining = round2(Math.max(0, ln.outstandingBalance - payAmt));
+          await tx.loanRepayment.create({
+            data: {
+              loanId: ln.id,
+              month: run.month,
+              year: run.year,
+              installmentAmount: payAmt,
+              principalPart: payAmt,
+              interestPart: 0,
+              remainingBalance: remaining,
+              type: 'PAYROLL',
+              payrollRunId: run.id,
+            },
+          });
+          await tx.employeeLoan.update({
+            where: { id: ln.id },
+            data: {
+              outstandingBalance: remaining,
+              ...(remaining <= 0 ? { status: 'CLOSED', settledAt: new Date() } : {}),
+            },
+          });
+        }
+      }
       return tx.payrollRun.update({
         where: { id: run.id },
         data: { status: 'PAID', paidAt: new Date() },
@@ -436,6 +592,25 @@ router.post(
       entityId: run.id,
       summary: `Marked payroll run ${run.runCode} as PAID.`,
     });
+
+    // Notify employees without including sensitive salary amounts in email
+    const paidSlips = await prisma.payslip.findMany({
+      where: { payrollRunId: run.id },
+      select: { id: true, employee: { select: { firstName: true, email: true } } },
+    });
+    const periodLabel = `${String(run.month).padStart(2, '0')}/${run.year}`;
+    for (const s of paidSlips) {
+      if (s.employee?.email) {
+        queueEmail({
+          toEmail: s.employee.email,
+          recipientName: s.employee.firstName,
+          templateKey: 'payslip_published',
+          idempotencyKey: `payslip-paid:${s.id}`,
+          data: { periodLabel, runCode: run.runCode },
+        });
+      }
+    }
+
     res.json({ success: true, data: updated });
   })
 );
@@ -450,7 +625,12 @@ router.delete(
     if (run.status !== 'DRAFT') {
       throw AppError.badRequest('Only DRAFT payroll runs can be deleted');
     }
-    await prisma.payrollRun.delete({ where: { id: run.id } });
+    await prisma.$transaction([
+      prisma.overtimeRequest.updateMany({ where: { payrollRunId: run.id }, data: { payrollRunId: null } }),
+      prisma.variablePayItem.updateMany({ where: { payrollRunId: run.id }, data: { payrollRunId: null } }),
+      prisma.expenseClaim.updateMany({ where: { payrollRunId: run.id }, data: { payrollRunId: null } }),
+      prisma.payrollRun.delete({ where: { id: run.id } }),
+    ]);
     await recordAuditLog({
       req,
       action: 'PAYROLL_DRAFT_DELETED',

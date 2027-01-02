@@ -262,6 +262,46 @@ export function getLeaveYearRange(year, startMonth = 1) {
 }
 
 /**
+ * Determine which leave year integer a given date belongs to under a configured start month.
+ * Example: with leaveYearStartMonth = 4 (April), 2026-02-15 belongs to leave year 2025.
+ */
+export function getLeaveYearForDate(date, startMonth = 1) {
+  const d = toUtcDateOnly(date);
+  const m = Math.min(12, Math.max(1, Number(startMonth || 1)));
+  if (!d) return new Date().getUTCFullYear();
+  const calMonth = d.getUTCMonth() + 1;
+  return calMonth < m ? d.getUTCFullYear() - 1 : d.getUTCFullYear();
+}
+
+/**
+ * Compute payroll period dates, cutoff date, and pay date using CompanyPolicy.payrollCutoffDay & payrollPayDay.
+ * Standard calendar-month window is preserved when cutoffDay is 28 or unset; otherwise cutoff marks the cycle end.
+ */
+export function computePayrollPeriod(month, year, policy = null) {
+  const m = Math.min(12, Math.max(1, Number(month)));
+  const y = Number(year);
+  const cutoffDay = Math.min(28, Math.max(1, Number(policy?.payrollCutoffDay || 28)));
+  const payDay = Math.min(28, Math.max(1, Number(policy?.payrollPayDay || 1)));
+
+  const monthRange = getMonthRangeUtc(y, m);
+  const cutoffDate = new Date(Date.UTC(y, m - 1, cutoffDay));
+  // If payDay <= cutoffDay, pay date falls in the following month (common 25th cutoff -> 1st payday pattern)
+  const payDate =
+    payDay <= cutoffDay ? new Date(Date.UTC(y, m, payDay)) : new Date(Date.UTC(y, m - 1, payDay));
+
+  return {
+    month: m,
+    year: y,
+    periodStart: monthRange.periodStart,
+    periodEnd: monthRange.periodEnd,
+    cutoffDay,
+    payDay,
+    cutoffDate,
+    payDate,
+  };
+}
+
+/**
  * Compute scheduled shift start & end DateTime (UTC instant) for a given attendance date,
  * properly handling overnight shifts and optional IANA timezone.
  */
