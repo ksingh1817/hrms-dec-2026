@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Eye, Plus, Search, Users } from 'lucide-react';
+import { Eye, Pencil, Plus, Search, Users } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { formatDate, formatWeekendLabel, humanize, statusBadgeVariant } from '../lib/format.js';
@@ -30,6 +30,8 @@ export function EmployeesPage() {
   const [deptFilter, setDeptFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [addOpen, setAddOpen] = useState(false);
+  const [editEmp, setEditEmp] = useState(null);
+  const [editForm, setEditForm] = useState({ firstName: '', lastName: '', phone: '', departmentId: '', designationId: '', managerId: '', workLocation: '', employmentType: 'FULL_TIME', status: 'ACTIVE' });
   const [selected, setSelected] = useState(null);
   const [detail, setDetail] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -90,6 +92,41 @@ export function EmployeesPage() {
       setDetail(res.data);
     } catch (err) {
       toast.error(err.message);
+    }
+  };
+
+  const openEdit = (emp) => {
+    setEditEmp(emp);
+    setEditForm({
+      firstName: emp.firstName,
+      lastName: emp.lastName,
+      phone: emp.phone || '',
+      departmentId: emp.departmentId || '',
+      designationId: emp.designationId || '',
+      managerId: emp.managerId || '',
+      workLocation: emp.workLocation || '',
+      employmentType: emp.employmentType || 'FULL_TIME',
+      status: emp.status,
+    });
+  };
+
+  const handleUpdate = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await api.patch(`/org/employees/${editEmp.id}`, {
+        ...editForm,
+        departmentId: editForm.departmentId || null,
+        designationId: editForm.designationId || null,
+        managerId: editForm.managerId || null,
+      });
+      toast.success('Employee updated');
+      setEditEmp(null);
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -241,9 +278,16 @@ export function EmployeesPage() {
                     </td>
                     <td className="px-4 py-3.5 text-xs text-slate-600">{formatDate(emp.joinDate)}</td>
                     <td className="px-4 py-3.5 text-right">
-                      <Button variant="ghost" size="xs" onClick={() => openDetail(emp)}>
-                        <Eye className="h-3.5 w-3.5" /> Profile
-                      </Button>
+                      <div className="inline-flex items-center gap-1">
+                        {hasPermission('employees:manage') && (
+                          <Button variant="ghost" size="xs" aria-label={`Edit ${emp.firstName}`} onClick={() => openEdit(emp)}>
+                            <Pencil className="h-3.5 w-3.5 text-slate-600" />
+                          </Button>
+                        )}
+                        <Button variant="ghost" size="xs" onClick={() => openDetail(emp)}>
+                          <Eye className="h-3.5 w-3.5" /> Profile
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -263,11 +307,11 @@ export function EmployeesPage() {
         footer={
           <>
             <Button variant="secondary" onClick={() => setAddOpen(false)}>Cancel</Button>
-            <Button loading={saving} onClick={handleCreate}>Create Employee</Button>
+            <Button type="submit" form="add-emp-form" loading={saving}>Create Employee</Button>
           </>
         }
       >
-        <form onSubmit={handleCreate} className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <form id="add-emp-form" onSubmit={handleCreate} className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <Field label="First Name" required>
             <Input value={form.firstName} onChange={(e) => setForm({ ...form, firstName: e.target.value })} required />
           </Field>
@@ -331,6 +375,62 @@ export function EmployeesPage() {
               Create JWT login account (default Employee role & password: {form.password})
             </label>
           </div>
+        </form>
+      </Modal>
+
+      {/* Edit Employee Modal */}
+      <Modal
+        open={Boolean(editEmp)}
+        onClose={() => setEditEmp(null)}
+        title={editEmp ? `Edit · ${editEmp.firstName} ${editEmp.lastName}` : ''}
+        subtitle={editEmp ? `${editEmp.employeeCode} · ${editEmp.email}` : ''}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setEditEmp(null)}>Cancel</Button>
+            <Button type="submit" form="edit-emp-form" loading={saving}>Save Changes</Button>
+          </>
+        }
+      >
+        <form id="edit-emp-form" onSubmit={handleUpdate} className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <Field label="First Name" required>
+            <Input value={editForm.firstName} onChange={(e) => setEditForm({ ...editForm, firstName: e.target.value })} required />
+          </Field>
+          <Field label="Last Name" required>
+            <Input value={editForm.lastName} onChange={(e) => setEditForm({ ...editForm, lastName: e.target.value })} required />
+          </Field>
+          <Field label="Phone">
+            <Input value={editForm.phone} onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })} />
+          </Field>
+          <Field label="Work Location">
+            <Input value={editForm.workLocation} onChange={(e) => setEditForm({ ...editForm, workLocation: e.target.value })} />
+          </Field>
+          <Field label="Department">
+            <Select value={editForm.departmentId} onChange={(e) => setEditForm({ ...editForm, departmentId: e.target.value })}>
+              <option value="">Unassigned</option>
+              {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+            </Select>
+          </Field>
+          <Field label="Designation">
+            <Select value={editForm.designationId} onChange={(e) => setEditForm({ ...editForm, designationId: e.target.value })}>
+              <option value="">Unassigned</option>
+              {designations.map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
+            </Select>
+          </Field>
+          <Field label="Reporting Manager">
+            <Select value={editForm.managerId} onChange={(e) => setEditForm({ ...editForm, managerId: e.target.value })}>
+              <option value="">None</option>
+              {employees.filter((e) => e.id !== editEmp?.id).map((e) => (
+                <option key={e.id} value={e.id}>{e.firstName} {e.lastName}</option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="Status" hint="Use Offboarding to exit/terminate">
+            <Select value={editForm.status} onChange={(e) => setEditForm({ ...editForm, status: e.target.value })}>
+              {['PREBOARDING', 'ACTIVE', 'ON_LEAVE', 'NOTICE_PERIOD'].map((s) => (
+                <option key={s} value={s}>{humanize(s)}</option>
+              ))}
+            </Select>
+          </Field>
         </form>
       </Modal>
 
@@ -415,6 +515,29 @@ export function EmployeesPage() {
                 </p>
               </div>
             )}
+
+            <div>
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
+                Assigned Assets ({detail.assetAllocations?.length || 0})
+              </h4>
+              {detail.assetAllocations?.length ? (
+                <div className="space-y-2">
+                  {detail.assetAllocations.map((al) => (
+                    <div key={al.id} className="border border-slate-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                      <div>
+                        <p className="font-semibold text-slate-800">{al.asset.name}</p>
+                        <p className="text-[11px] font-mono text-slate-500">
+                          {al.asset.assetTag} · {al.asset.category?.name} · Allocated {formatDate(al.allocatedAt)}
+                        </p>
+                      </div>
+                      <Badge variant={statusBadgeVariant(al.status)}>{humanize(al.status)}</Badge>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-400">No company assets allocated.</p>
+              )}
+            </div>
           </div>
         )}
       </Modal>

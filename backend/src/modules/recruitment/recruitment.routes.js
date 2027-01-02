@@ -3,9 +3,10 @@ import { z } from 'zod';
 import { prisma } from '../../config/prisma.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/AppError.js';
-import { addUtcDays, toUtcDateOnly } from '../../utils/dates.js';
+import { addUtcDays, isValidHttpUrl, toUtcDateOnly } from '../../utils/dates.js';
 import { hashPassword } from '../../utils/password.js';
 import { initializeEmployeeLeaveQuotas } from '../../utils/policyHelper.js';
+import { nextEmployeeCode, nextJobCode } from '../../utils/scoping.js';
 import { recordAuditLog } from '../../utils/audit.js';
 import { authenticate } from '../../middleware/auth.js';
 import { requirePermission } from '../../middleware/rbac.js';
@@ -38,7 +39,7 @@ const candidateSchema = z.object({
   lastName: z.string().min(1).max(80),
   email: z.string().email(),
   phone: z.string().max(40).optional().nullable(),
-  resumeUrl: z.string().max(500).optional().nullable(),
+  resumeUrl: z.string().max(500).refine((v) => isValidHttpUrl(v), 'Must be http/https URL').optional().nullable(),
   source: z.string().max(60).optional().default('Direct'),
   stage: z.enum(['APPLIED', 'SCREENING', 'INTERVIEW', 'OFFER', 'HIRED', 'REJECTED', 'WITHDRAWN']).optional().default('APPLIED'),
   rating: z.number().int().min(1).max(5).optional().nullable(),
@@ -54,7 +55,7 @@ const interviewSchema = z.object({
   scheduledAt: z.string().min(8),
   durationMinutes: z.number().int().min(15).max(240).optional().default(60),
   mode: z.enum(['VIDEO', 'PHONE', 'IN_PERSON']).optional().default('VIDEO'),
-  meetingLink: z.string().max(400).optional().nullable(),
+  meetingLink: z.string().max(400).refine((v) => isValidHttpUrl(v), 'Must be http/https URL').optional().nullable(),
   status: z.enum(['SCHEDULED', 'COMPLETED', 'CANCELLED', 'NO_SHOW']).optional().default('SCHEDULED'),
   feedback: z.string().max(1000).optional().nullable(),
   score: z.number().int().min(1).max(10).optional().nullable(),
@@ -93,8 +94,7 @@ router.post(
   requirePermission('recruitment:manage'),
   validate({ body: jobSchema }),
   asyncHandler(async (req, res) => {
-    const count = await prisma.jobPosting.count();
-    const code = req.body.code || `REQ-${new Date().getUTCFullYear()}-${String(count + 1).padStart(2, '0')}`;
+    const code = req.body.code || (await nextJobCode(new Date().getUTCFullYear()));
     const job = await prisma.jobPosting.create({
       data: {
         ...req.body,
@@ -261,10 +261,16 @@ router.post(
   })
 );
 
+const hireSchema = z.object({
+  startDate: z.string().min(8).optional(),
+  password: z.string().min(8).optional(),
+});
+
 // One-click lifecycle handoff: Hire Candidate -> Create Employee + User + Shift + Quotas + Onboarding Plan
 router.post(
   '/candidates/:id/hire',
   requirePermission('recruitment:manage'),
+  validate({ body: hireSchema }),
   asyncHandler(async (req, res) => {
     const candidate = await prisma.candidate.findUnique({
       where: { id: req.params.id },
@@ -275,13 +281,19 @@ router.post(
       throw AppError.conflict('Candidate has already been converted to an employee');
     }
 
+    const existingEmp = await prisma.employee.findUnique({
+      where: { email: candidate.email.toLowerCase() },
+    });
+    if (existingEmp) {
+      throw AppError.conflict(`An employee with email ${candidate.email} already exists (${existingEmp.employeeCode}).`);
+    }
+
     const joinDate = req.body?.startDate
       ? toUtcDateOnly(req.body.startDate)
       : candidate.offer?.startDate || toUtcDateOnly(new Date());
 
     const result = await prisma.$transaction(async (tx) => {
-      const empCount = await tx.employee.count();
-      const employeeCode = `EMP-${1001 + empCount + Math.floor(Math.random() * 50)}`;
+      const employeeCode = await nextEmployeeCode(tx);
 
       const employee = await tx.employee.create({
         data: {
@@ -300,7 +312,7 @@ router.post(
         },
       });
 
-      const passwordHash = await hashPassword('Password@123');
+      const passwordHash = await hashPassword(req.body?.password || 'Password@123');
       const user = await tx.user.create({
         data: { email: employee.email, passwordHash, employeeId: employee.id, isActive: true },
       });
@@ -372,6 +384,19 @@ router.post(
         await tx.jobOffer.update({
           where: { id: candidate.offer.id },
           data: { status: 'ACCEPTED', respondedAt: candidate.offer.respondedAt || new Date() },
+        });
+      }
+
+      // Auto-decrement open positions and close requisition when filled
+      if (candidate.jobPosting.openPositions > 1) {
+        await tx.jobPosting.update({
+          where: { id: candidate.jobPosting.id },
+          data: { openPositions: candidate.jobPosting.openPositions - 1 },
+        });
+      } else if (candidate.jobPosting.status === 'OPEN') {
+        await tx.jobPosting.update({
+          where: { id: candidate.jobPosting.id },
+          data: { openPositions: 0, status: 'CLOSED' },
         });
       }
 

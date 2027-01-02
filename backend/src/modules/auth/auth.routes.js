@@ -13,7 +13,7 @@ import {
   verifyRefreshToken,
 } from '../../utils/jwt.js';
 import { recordAuditLog } from '../../utils/audit.js';
-import { authenticate } from '../../middleware/auth.js';
+import { authenticate, invalidateAuthCache } from '../../middleware/auth.js';
 import { validate } from '../../middleware/validate.js';
 
 const router = Router();
@@ -161,8 +161,30 @@ router.post(
 
     const tokenHash = hashToken(refreshToken);
     const stored = await prisma.refreshToken.findUnique({ where: { tokenHash } });
-    if (!stored || stored.revokedAt || stored.expiresAt < new Date()) {
-      throw AppError.unauthorized('Refresh token has been revoked or expired');
+    if (!stored) {
+      throw AppError.unauthorized('Refresh token not recognized');
+    }
+
+    // Reuse detection: if an already-revoked token is replayed, revoke all user sessions
+    if (stored.revokedAt) {
+      await prisma.refreshToken.updateMany({
+        where: { userId: stored.userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      invalidateAuthCache(stored.userId);
+      await recordAuditLog({
+        req,
+        userId: stored.userId,
+        action: 'AUTH_REFRESH_REUSE_DETECTED',
+        entityType: 'User',
+        entityId: stored.userId,
+        summary: 'Detected revoked refresh token replay; revoked all active sessions.',
+      });
+      throw AppError.unauthorized('Refresh token reuse detected. All sessions have been revoked.');
+    }
+
+    if (stored.expiresAt < new Date()) {
+      throw AppError.unauthorized('Refresh token has expired');
     }
 
     const user = await prisma.user.findUnique({ where: { id: decoded.sub } });
@@ -170,18 +192,21 @@ router.post(
       throw AppError.unauthorized('Account is inactive');
     }
 
-    // Rotate refresh token atomically
+    // Rotate refresh token atomically with conditional revokedAt: null guard
     const newAccessToken = signAccessToken({ sub: user.id, email: user.email });
     const newRefreshToken = signRefreshToken({ sub: user.id });
     const newHash = hashToken(newRefreshToken);
     const expiresAt = new Date(Date.now() + parseDurationMs(env.jwtRefreshExpiresIn));
 
-    await prisma.$transaction([
-      prisma.refreshToken.update({
-        where: { id: stored.id },
+    await prisma.$transaction(async (tx) => {
+      const revoked = await tx.refreshToken.updateMany({
+        where: { id: stored.id, revokedAt: null },
         data: { revokedAt: new Date(), replacedByToken: newHash },
-      }),
-      prisma.refreshToken.create({
+      });
+      if (revoked.count !== 1) {
+        throw AppError.unauthorized('Refresh token was already consumed');
+      }
+      await tx.refreshToken.create({
         data: {
           tokenHash: newHash,
           userId: user.id,
@@ -189,8 +214,8 @@ router.post(
           userAgent: req.get('user-agent') || null,
           ipAddress: req.ip || null,
         },
-      }),
-    ]);
+      });
+    });
 
     const profile = await buildUserPayload(user.id);
     res.json({
@@ -208,11 +233,25 @@ router.post(
   '/logout',
   asyncHandler(async (req, res) => {
     const refreshToken = req.body?.refreshToken;
-    if (refreshToken) {
-      await prisma.refreshToken.updateMany({
+    if (typeof refreshToken === 'string' && refreshToken.length > 0) {
+      const updated = await prisma.refreshToken.findFirst({
         where: { tokenHash: hashToken(refreshToken), revokedAt: null },
-        data: { revokedAt: new Date() },
+        select: { id: true, userId: true },
       });
+      if (updated) {
+        await prisma.refreshToken.update({
+          where: { id: updated.id },
+          data: { revokedAt: new Date() },
+        });
+        await recordAuditLog({
+          req,
+          userId: updated.userId,
+          action: 'AUTH_LOGOUT',
+          entityType: 'User',
+          entityId: updated.userId,
+          summary: 'User signed out and revoked refresh token.',
+        });
+      }
     }
     res.json({ success: true, message: 'Signed out successfully' });
   })
@@ -225,6 +264,14 @@ router.post(
     await prisma.refreshToken.updateMany({
       where: { userId: req.user.id, revokedAt: null },
       data: { revokedAt: new Date() },
+    });
+    invalidateAuthCache(req.user.id);
+    await recordAuditLog({
+      req,
+      action: 'AUTH_LOGOUT_ALL',
+      entityType: 'User',
+      entityId: req.user.id,
+      summary: `${req.user.email} revoked all active sessions.`,
     });
     res.json({ success: true, message: 'All active sessions revoked' });
   })
@@ -253,12 +300,16 @@ router.post(
 
     const newHash = await hashPassword(newPassword);
     await prisma.$transaction([
-      prisma.user.update({ where: { id: user.id }, data: { passwordHash: newHash } }),
+      prisma.user.update({
+        where: { id: user.id },
+        data: { passwordHash: newHash, passwordChangedAt: new Date() },
+      }),
       prisma.refreshToken.updateMany({
         where: { userId: user.id, revokedAt: null },
         data: { revokedAt: new Date() },
       }),
     ]);
+    invalidateAuthCache(user.id);
 
     await recordAuditLog({
       req,

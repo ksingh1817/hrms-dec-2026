@@ -14,5 +14,8 @@
     "prisma:migrate": "npm --prefix backend run prisma:migrate",
     "prisma:seed": "npm --prefix backend run prisma:seed",
     "prisma:push": "npm --prefix backend run prisma:push"
+  },
+  "dependencies": {
+    "@prisma/client": "^7.10.1"
   }
 }

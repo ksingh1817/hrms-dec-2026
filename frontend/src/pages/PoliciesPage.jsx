@@ -1,35 +1,42 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CalendarDays, Plus, Save, Trash2 } from 'lucide-react';
+import { CalendarDays, Pencil, Plus, Save, Trash2 } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
-import { formatDate, formatWeekendLabel, WEEKDAYS } from '../lib/format.js';
+import { formatDate, formatWeekendLabel, getCurrentPeriod, WEEKDAYS } from '../lib/format.js';
 import {
   Badge,
   Button,
   Card,
   CardHeader,
+  ConfirmDialog,
   Field,
   Input,
   LoadingState,
   Modal,
   PageHeader,
+  Select,
   Textarea,
   useToast,
 } from '../components/ui.jsx';
+
+const TIMEZONES = ['UTC', 'Asia/Kolkata', 'America/New_York', 'America/Chicago', 'America/Los_Angeles', 'Europe/London', 'Europe/Berlin', 'Asia/Dubai', 'Asia/Singapore', 'Australia/Sydney'];
 
 export function PoliciesPage() {
   const { hasPermission, refreshPolicy } = useAuth();
   const canManage = hasPermission('policies:manage');
   const toast = useToast();
+  const cur = getCurrentPeriod();
 
   const [policy, setPolicy] = useState(null);
   const [holidays, setHolidays] = useState([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [holidayModal, setHolidayModal] = useState(false);
+  const [editingHoliday, setEditingHoliday] = useState(null);
+  const [deleteHoliday, setDeleteHoliday] = useState(null);
   const [holidayForm, setHolidayForm] = useState({
     name: '',
-    date: '2026-12-31',
+    date: cur.isoDate,
     isOptional: false,
     isRecurring: false,
     description: '',
@@ -72,6 +79,7 @@ export function PoliciesPage() {
       await api.patch(`/policies/${policy.id}`, {
         name: policy.name,
         companyName: policy.companyName,
+        timezone: policy.timezone || 'UTC',
         currency: policy.currency,
         weekendDays: policy.weekendDays,
         workHoursPerDay: Number(policy.workHoursPerDay),
@@ -98,26 +106,35 @@ export function PoliciesPage() {
     }
   };
 
-  const handleAddHoliday = async (e) => {
+  const handleSaveHoliday = async (e) => {
     e.preventDefault();
     try {
-      await api.post('/policies/holidays', { ...holidayForm, policyId: policy?.id });
-      toast.success('Public holiday added');
+      if (editingHoliday) {
+        await api.patch(`/policies/holidays/${editingHoliday.id}`, holidayForm);
+        toast.success('Public holiday updated');
+      } else {
+        await api.post('/policies/holidays', { ...holidayForm, policyId: policy?.id });
+        toast.success('Public holiday added');
+      }
       setHolidayModal(false);
-      setHolidayForm({ name: '', date: '2026-12-31', isOptional: false, isRecurring: false, description: '' });
+      setEditingHoliday(null);
+      setHolidayForm({ name: '', date: getCurrentPeriod().isoDate, isOptional: false, isRecurring: false, description: '' });
       await load();
     } catch (err) {
       toast.error(err.message);
     }
   };
 
-  const handleDeleteHoliday = async (id) => {
+  const handleDeleteHoliday = async () => {
+    if (!deleteHoliday) return;
     try {
-      await api.del(`/policies/holidays/${id}`);
+      await api.del(`/policies/holidays/${deleteHoliday.id}`);
       toast.success('Holiday removed');
+      setDeleteHoliday(null);
       await load();
     } catch (err) {
       toast.error(err.message);
+      setDeleteHoliday(null);
     }
   };
 
@@ -211,6 +228,15 @@ export function PoliciesPage() {
                   value={policy.name}
                   onChange={(e) => setPolicy({ ...policy, name: e.target.value })}
                 />
+              </Field>
+              <Field label="Company Timezone (IANA)" hint="Drives attendance day rollover & shift evaluation">
+                <Select
+                  disabled={!canManage}
+                  value={policy.timezone || 'UTC'}
+                  onChange={(e) => setPolicy({ ...policy, timezone: e.target.value })}
+                >
+                  {TIMEZONES.map((tz) => <option key={tz} value={tz}>{tz}</option>)}
+                </Select>
               </Field>
               <Field label="Work Hours / Day">
                 <Input
@@ -350,13 +376,34 @@ export function PoliciesPage() {
                     </div>
                   </div>
                   {canManage && (
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteHoliday(h.id)}
-                      className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        aria-label={`Edit ${h.name}`}
+                        onClick={() => {
+                          setEditingHoliday(h);
+                          setHolidayForm({
+                            name: h.name,
+                            date: String(h.date).slice(0, 10),
+                            isOptional: Boolean(h.isOptional),
+                            isRecurring: Boolean(h.isRecurring),
+                            description: h.description || '',
+                          });
+                          setHolidayModal(true);
+                        }}
+                        className="text-slate-400 hover:text-teal-700 p-1 cursor-pointer"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete ${h.name}`}
+                        onClick={() => setDeleteHoliday(h)}
+                        className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
                   )}
                 </div>
               ))}
@@ -367,21 +414,21 @@ export function PoliciesPage() {
 
       <Modal
         open={holidayModal}
-        onClose={() => setHolidayModal(false)}
-        title="Add Public Holiday"
+        onClose={() => { setHolidayModal(false); setEditingHoliday(null); }}
+        title={editingHoliday ? 'Edit Public Holiday' : 'Add Public Holiday'}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setHolidayModal(false)}>Cancel</Button>
-            <Button onClick={handleAddHoliday}>Add Holiday</Button>
+            <Button variant="secondary" onClick={() => { setHolidayModal(false); setEditingHoliday(null); }}>Cancel</Button>
+            <Button type="submit" form="holiday-form">{editingHoliday ? 'Save Changes' : 'Add Holiday'}</Button>
           </>
         }
       >
-        <div className="space-y-4">
+        <form id="holiday-form" onSubmit={handleSaveHoliday} className="space-y-4">
           <Field label="Holiday Name" required>
-            <Input value={holidayForm.name} onChange={(e) => setHolidayForm({ ...holidayForm, name: e.target.value })} />
+            <Input value={holidayForm.name} onChange={(e) => setHolidayForm({ ...holidayForm, name: e.target.value })} required />
           </Field>
           <Field label="Date" required>
-            <Input type="date" value={holidayForm.date} onChange={(e) => setHolidayForm({ ...holidayForm, date: e.target.value })} />
+            <Input type="date" value={holidayForm.date} onChange={(e) => setHolidayForm({ ...holidayForm, date: e.target.value })} required />
           </Field>
           <div className="flex items-center gap-6">
             <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
@@ -404,8 +451,17 @@ export function PoliciesPage() {
           <Field label="Description">
             <Textarea value={holidayForm.description} onChange={(e) => setHolidayForm({ ...holidayForm, description: e.target.value })} />
           </Field>
-        </div>
+        </form>
       </Modal>
+
+      <ConfirmDialog
+        open={Boolean(deleteHoliday)}
+        onClose={() => setDeleteHoliday(null)}
+        onConfirm={handleDeleteHoliday}
+        title="Delete Holiday?"
+        message={deleteHoliday ? `Remove public holiday "${deleteHoliday.name}"?` : ''}
+        confirmLabel="Delete"
+      />
     </div>
   );
 }

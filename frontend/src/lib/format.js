@@ -93,6 +93,15 @@ export function initials(firstName = '', lastName = '') {
   return `${firstName?.[0] || ''}${lastName?.[0] || ''}`.toUpperCase() || 'U';
 }
 
+export function getCurrentPeriod() {
+  const now = new Date();
+  return {
+    year: now.getFullYear(),
+    month: now.getMonth() + 1,
+    isoDate: now.toISOString().slice(0, 10),
+  };
+}
+
 export function statusBadgeVariant(status) {
   switch (String(status || '').toUpperCase()) {
     case 'ACTIVE':
@@ -103,6 +112,11 @@ export function statusBadgeVariant(status) {
     case 'ACCEPTED':
     case 'HIRED':
     case 'OPEN':
+    case 'AVAILABLE':
+    case 'ACKNOWLEDGED':
+    case 'SUBMITTED':
+    case 'NEW':
+    case 'GOOD':
       return 'success';
     case 'PENDING':
     case 'LATE':
@@ -114,6 +128,10 @@ export function statusBadgeVariant(status) {
     case 'SCREENING':
     case 'SENT':
     case 'FINALIZED':
+    case 'RETURN_PENDING':
+    case 'SUBMISSION_PENDING':
+    case 'UNDER_MAINTENANCE':
+    case 'FAIR':
       return 'warning';
     case 'REJECTED':
     case 'TERMINATED':
@@ -122,6 +140,9 @@ export function statusBadgeVariant(status) {
     case 'NO_SHOW':
     case 'OVERDRAWN':
     case 'EXITED':
+    case 'DAMAGED':
+    case 'LOST':
+    case 'LOST_REPORTED':
       return 'danger';
     case 'PREBOARDING':
     case 'WORK_FROM_HOME':
@@ -130,6 +151,7 @@ export function statusBadgeVariant(status) {
     case 'ON_LEAVE':
     case 'HOLIDAY':
     case 'SCHEDULED':
+    case 'ALLOCATED':
       return 'info';
     default:
       return 'neutral';

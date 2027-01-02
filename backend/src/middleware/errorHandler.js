@@ -23,6 +23,9 @@ export function errorHandler(err, _req, res, _next) {
   } else if (err?.code === 'P2003') {
     statusCode = 400;
     message = 'Operation violates a related record reference constraint.';
+  } else if (err?.code === 'P2023') {
+    statusCode = 400;
+    message = 'Malformed identifier format.';
   }
 
   if (statusCode >= 500 && !err.isOperational) {

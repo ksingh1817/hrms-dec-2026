@@ -3,7 +3,19 @@ import { z } from 'zod';
 import { prisma } from '../../config/prisma.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/AppError.js';
-import { calculateWorkingDays, formatIsoDate, round2, toUtcDateOnly } from '../../utils/dates.js';
+import {
+  calculateClippedWorkingDays,
+  calculateWorkingDays,
+  eachUtcDate,
+  formatIsoDate,
+  getLeaveYearRange,
+  isPublicHoliday,
+  isWeekendDay,
+  isValidHttpUrl,
+  round2,
+  toDateOnlyInTimezone,
+  toUtcDateOnly,
+} from '../../utils/dates.js';
 import {
   canTransitionLeaveStatus,
   computeLeaveBalance,
@@ -14,6 +26,11 @@ import {
   getActivePolicy,
   resolveEmployeeShift,
 } from '../../utils/policyHelper.js';
+import {
+  assertNotSelfAction,
+  getAccessibleEmployeeIds,
+  nextLeaveRequestNumber,
+} from '../../utils/scoping.js';
 import { recordAuditLog } from '../../utils/audit.js';
 import { authenticate } from '../../middleware/auth.js';
 import { hasPermission, requireAnyPermission, requirePermission } from '../../middleware/rbac.js';
@@ -51,6 +68,14 @@ const bulkInitSchema = z.object({
   carryForwardFromYear: z.number().int().min(2019).max(2099).optional().nullable(),
 });
 
+const previewLeaveSchema = z.object({
+  employeeId: z.string().uuid().optional(),
+  leaveTypeId: z.string().uuid(),
+  startDate: z.string().min(8),
+  endDate: z.string().min(8),
+  isHalfDay: z.boolean().optional().default(false),
+});
+
 const applyLeaveSchema = z.object({
   employeeId: z.string().uuid().optional(),
   leaveTypeId: z.string().uuid(),
@@ -59,7 +84,12 @@ const applyLeaveSchema = z.object({
   isHalfDay: z.boolean().optional().default(false),
   halfDaySession: z.enum(['FIRST_HALF', 'SECOND_HALF']).optional().nullable(),
   reason: z.string().min(3).max(600),
-  attachmentUrl: z.string().max(500).optional().nullable(),
+  attachmentUrl: z
+    .string()
+    .max(500)
+    .refine((v) => isValidHttpUrl(v), 'Attachment URL must start with http:// or https://')
+    .optional()
+    .nullable(),
 });
 
 const reviewSchema = z.object({
@@ -70,36 +100,47 @@ const cancelSchema = z.object({
   cancelReason: z.string().max(400).optional().nullable(),
 });
 
-async function recomputeQuotaTotals(tx, employeeId, leaveTypeId, year) {
-  const leaveType = await tx.leaveType.findUnique({ where: { id: leaveTypeId } });
+async function recomputeQuotaTotals(tx, employeeId, leaveTypeId, year, policyOverride = null) {
+  const [leaveType, policy] = await Promise.all([
+    tx.leaveType.findUnique({ where: { id: leaveTypeId } }),
+    policyOverride ? Promise.resolve(policyOverride) : getActivePolicy(),
+  ]);
   const quota = await ensureLeaveQuota(employeeId, leaveType, year, tx);
 
-  const yearStart = new Date(Date.UTC(year, 0, 1));
-  const yearEnd = new Date(Date.UTC(year, 11, 31));
+  const { start: yearStart, end: yearEnd } = getLeaveYearRange(year, policy?.leaveYearStartMonth || 1);
+  const shiftInfo = await resolveEmployeeShift(employeeId, yearStart);
+  const weekendDays = shiftInfo.weekendDaysOverride || policy?.weekendDays || [0, 6];
+  const holidays = policy?.holidays || [];
 
-  const [approvedAgg, pendingAgg] = await Promise.all([
-    tx.leaveRequest.aggregate({
-      where: {
-        employeeId,
-        leaveTypeId,
-        status: 'APPROVED',
-        startDate: { gte: yearStart, lte: yearEnd },
-      },
-      _sum: { totalDays: true },
-    }),
-    tx.leaveRequest.aggregate({
-      where: {
-        employeeId,
-        leaveTypeId,
-        status: 'PENDING',
-        startDate: { gte: yearStart, lte: yearEnd },
-      },
-      _sum: { totalDays: true },
-    }),
-  ]);
+  const overlapping = await tx.leaveRequest.findMany({
+    where: {
+      employeeId,
+      leaveTypeId,
+      status: { in: ['APPROVED', 'PENDING'] },
+      startDate: { lte: yearEnd },
+      endDate: { gte: yearStart },
+    },
+    select: { startDate: true, endDate: true, status: true, isHalfDay: true },
+  });
 
-  const usedDays = round2(approvedAgg._sum.totalDays || 0);
-  const pendingDays = round2(pendingAgg._sum.totalDays || 0);
+  let usedDays = 0;
+  let pendingDays = 0;
+  for (const lr of overlapping) {
+    const clipped = calculateClippedWorkingDays({
+      startDate: lr.startDate,
+      endDate: lr.endDate,
+      windowStart: yearStart,
+      windowEnd: yearEnd,
+      weekendDays,
+      holidays,
+      isHalfDay: lr.isHalfDay,
+    });
+    if (lr.status === 'APPROVED') usedDays += clipped;
+    else if (lr.status === 'PENDING') pendingDays += clipped;
+  }
+
+  usedDays = round2(usedDays);
+  pendingDays = round2(pendingDays);
   const totalEntitled = round2(
     Number(quota.allocatedDays) + Number(quota.carriedForwardDays) + Number(quota.adjustmentDays)
   );
@@ -110,6 +151,41 @@ async function recomputeQuotaTotals(tx, employeeId, leaveTypeId, year) {
   return tx.leaveQuota.update({
     where: { id: quota.id },
     data: { usedDays, pendingDays, overdrawnDays },
+  });
+}
+
+async function syncLeaveAttendance(tx, lr, policy, shiftInfo) {
+  const effectiveWeekends = shiftInfo.weekendDaysOverride || policy?.weekendDays || [0, 6];
+  const holidays = policy?.holidays || [];
+  for (const d of eachUtcDate(lr.startDate, lr.endDate)) {
+    if (isWeekendDay(d, effectiveWeekends) || isPublicHoliday(d, holidays)) continue;
+    await tx.attendanceRecord.upsert({
+      where: { employeeId_date: { employeeId: lr.employeeId, date: d } },
+      update: {
+        status: lr.isHalfDay ? 'HALF_DAY' : 'ON_LEAVE',
+        notes: `${lr.leaveType.name} (${lr.requestNumber})`,
+      },
+      create: {
+        employeeId: lr.employeeId,
+        shiftId: shiftInfo.shift?.id || null,
+        date: d,
+        status: lr.isHalfDay ? 'HALF_DAY' : 'ON_LEAVE',
+        source: 'SYSTEM',
+        notes: `${lr.leaveType.name} (${lr.requestNumber})`,
+      },
+    });
+  }
+}
+
+async function revertLeaveAttendance(tx, lr) {
+  await tx.attendanceRecord.deleteMany({
+    where: {
+      employeeId: lr.employeeId,
+      date: { gte: lr.startDate, lte: lr.endDate },
+      source: 'SYSTEM',
+      status: { in: ['ON_LEAVE', 'HALF_DAY'] },
+      notes: { contains: lr.requestNumber },
+    },
   });
 }
 
@@ -342,6 +418,7 @@ router.patch(
 router.post(
   '/preview',
   requireAnyPermission('leaves:apply', 'leaves:read_own'),
+  validate({ body: previewLeaveSchema }),
   asyncHandler(async (req, res) => {
     const { leaveTypeId, startDate, endDate, isHalfDay = false, employeeId } = req.body;
     const targetEmpId =
@@ -394,15 +471,26 @@ router.post(
 // Leave Requests list
 router.get(
   '/requests',
-  requireAnyPermission('leaves:read_own', 'leaves:read_all', 'leaves:approve'),
+  requireAnyPermission('leaves:read_own', 'leaves:read_team', 'leaves:read_all', 'leaves:approve'),
   asyncHandler(async (req, res) => {
-    const canReadAll =
-      hasPermission(req.user, 'leaves:read_all') || hasPermission(req.user, 'leaves:approve');
+    const accessibleIds = await getAccessibleEmployeeIds(
+      req.user,
+      'leaves:read_all',
+      'leaves:read_team'
+    );
     const where = {};
 
-    if (!canReadAll || req.query.scope === 'me') {
+    if (req.query.scope === 'me') {
       if (!req.user.employeeId) return res.json({ success: true, data: [] });
       where.employeeId = req.user.employeeId;
+    } else if (accessibleIds !== null) {
+      if (req.query.employeeId) {
+        const reqId = String(req.query.employeeId);
+        if (!accessibleIds.includes(reqId)) throw AppError.forbidden('Access restricted to your team');
+        where.employeeId = reqId;
+      } else {
+        where.employeeId = { in: accessibleIds };
+      }
     } else if (req.query.employeeId) {
       where.employeeId = String(req.query.employeeId);
     }
@@ -466,19 +554,41 @@ router.post(
     ]);
 
     if (!employee) throw AppError.notFound('Employee not found');
+    if (['EXITED', 'TERMINATED'].includes(employee.status)) {
+      throw AppError.badRequest('Cannot apply leave for an exited or terminated employee');
+    }
     if (!leaveType || !leaveType.isActive) throw AppError.notFound('Leave type not found');
     if (req.body.isHalfDay && !leaveType.allowHalfDay) {
       throw AppError.badRequest(`Half-day leave is not allowed for ${leaveType.name}`);
     }
+    if (leaveType.requiresAttachment && !req.body.attachmentUrl) {
+      throw AppError.badRequest(`${leaveType.name} requires an attachment URL (e.g. medical note).`);
+    }
+    if (leaveType.minNoticeDays > 0 && !canApplyForOthers) {
+      const today = toDateOnlyInTimezone(new Date(), policy?.timezone || 'UTC');
+      const noticeDays = Math.floor((startDate.getTime() - today.getTime()) / 86400000);
+      if (noticeDays < leaveType.minNoticeDays) {
+        throw AppError.badRequest(
+          `${leaveType.name} requires at least ${leaveType.minNoticeDays} day(s) advance notice.`
+        );
+      }
+    }
 
-    // Overlap check against PENDING/APPROVED requests
-    const overlap = await prisma.leaveRequest.findFirst({
+    // Overlap check (allows complementary FIRST_HALF + SECOND_HALF on the same date!)
+    const candidateOverlaps = await prisma.leaveRequest.findMany({
       where: {
         employeeId,
         status: { in: ['PENDING', 'APPROVED'] },
         startDate: { lte: endDate },
         endDate: { gte: startDate },
       },
+    });
+    const reqSession = req.body.isHalfDay ? req.body.halfDaySession || 'FIRST_HALF' : null;
+    const overlap = candidateOverlaps.find((existing) => {
+      if (req.body.isHalfDay && existing.isHalfDay && formatIsoDate(existing.startDate) === formatIsoDate(startDate)) {
+        return existing.halfDaySession === reqSession;
+      }
+      return true;
     });
     if (overlap) {
       throw AppError.conflict(
@@ -515,10 +625,8 @@ router.post(
       throw AppError.badRequest(eligibility.reason, { balance, calc });
     }
 
-    const count = await prisma.leaveRequest.count();
-    const requestNumber = `LR-${year}-${String(count + 1).padStart(4, '0')}`;
-
     const created = await prisma.$transaction(async (tx) => {
+      const requestNumber = await nextLeaveRequestNumber(year, tx);
       const lr = await tx.leaveRequest.create({
         data: {
           requestNumber,
@@ -552,7 +660,10 @@ router.post(
         },
       });
 
-      await recomputeQuotaTotals(tx, employeeId, leaveType.id, year);
+      await recomputeQuotaTotals(tx, employeeId, leaveType.id, startDate.getUTCFullYear(), policy);
+      if (endDate.getUTCFullYear() !== startDate.getUTCFullYear()) {
+        await recomputeQuotaTotals(tx, employeeId, leaveType.id, endDate.getUTCFullYear(), policy);
+      }
       return lr;
     });
 
@@ -579,9 +690,25 @@ router.post(
       include: { leaveType: true, employee: true },
     });
     if (!lr) throw AppError.notFound('Leave request not found');
+    assertNotSelfAction(req.user, lr.employeeId, 'approve');
+
+    const accessibleIds = await getAccessibleEmployeeIds(
+      req.user,
+      'leaves:read_all',
+      'leaves:read_team'
+    );
+    if (accessibleIds !== null && !accessibleIds.includes(lr.employeeId)) {
+      throw AppError.forbidden('You can only approve leave requests for your team');
+    }
+
     if (!canTransitionLeaveStatus(lr.status, 'APPROVED')) {
       throw AppError.badRequest(`Cannot approve a request with status ${lr.status}`);
     }
+
+    const [policy, shiftInfo] = await Promise.all([
+      getActivePolicy(),
+      resolveEmployeeShift(lr.employeeId, lr.startDate),
+    ]);
 
     const updated = await prisma.$transaction(async (tx) => {
       const rec = await tx.leaveRequest.update({
@@ -606,7 +733,11 @@ router.post(
         },
       });
 
-      await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, lr.startDate.getUTCFullYear());
+      await syncLeaveAttendance(tx, lr, policy, shiftInfo);
+      await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, lr.startDate.getUTCFullYear(), policy);
+      if (lr.endDate.getUTCFullYear() !== lr.startDate.getUTCFullYear()) {
+        await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, lr.endDate.getUTCFullYear(), policy);
+      }
       return rec;
     });
 
@@ -633,6 +764,17 @@ router.post(
       include: { leaveType: true, employee: true },
     });
     if (!lr) throw AppError.notFound('Leave request not found');
+    assertNotSelfAction(req.user, lr.employeeId, 'reject');
+
+    const accessibleIds = await getAccessibleEmployeeIds(
+      req.user,
+      'leaves:read_all',
+      'leaves:read_team'
+    );
+    if (accessibleIds !== null && !accessibleIds.includes(lr.employeeId)) {
+      throw AppError.forbidden('You can only reject leave requests for your team');
+    }
+
     if (!canTransitionLeaveStatus(lr.status, 'REJECTED')) {
       throw AppError.badRequest(`Cannot reject a request with status ${lr.status}`);
     }
@@ -718,7 +860,11 @@ router.post(
         },
       });
 
+      await revertLeaveAttendance(tx, lr);
       await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, lr.startDate.getUTCFullYear());
+      if (lr.endDate.getUTCFullYear() !== lr.startDate.getUTCFullYear()) {
+        await recomputeQuotaTotals(tx, lr.employeeId, lr.leaveTypeId, lr.endDate.getUTCFullYear());
+      }
       return rec;
     });
 

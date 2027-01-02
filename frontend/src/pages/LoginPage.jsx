@@ -13,12 +13,14 @@ const DEMO_ACCOUNTS = [
   { label: 'Employee', email: 'employee@acme.com', desc: 'Clock-in, leaves & payslips' },
 ];
 
+const SHOW_DEMO_ACCOUNTS = import.meta.env.DEV || import.meta.env.VITE_DEMO_MODE === 'true';
+
 export function LoginPage() {
   const { login } = useAuth();
   const navigate = useNavigate();
   const toast = useToast();
-  const [email, setEmail] = useState('admin@acme.com');
-  const [password, setPassword] = useState('Password@123');
+  const [email, setEmail] = useState(SHOW_DEMO_ACCOUNTS ? 'admin@acme.com' : '');
+  const [password, setPassword] = useState(SHOW_DEMO_ACCOUNTS ? 'Password@123' : '');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -135,6 +137,7 @@ export function LoginPage() {
             </form>
           </div>
 
+          {SHOW_DEMO_ACCOUNTS && (
           <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
             <div className="flex items-center justify-between mb-3">
               <p className="text-xs font-semibold text-slate-700 uppercase tracking-wide">
@@ -163,6 +166,7 @@ export function LoginPage() {
               ))}
             </div>
           </div>
+          )}
         </div>
       </div>
     </div>

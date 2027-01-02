@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, Save, ShieldCheck } from 'lucide-react';
+import { Plus, Power, Save, ShieldCheck, Trash2 } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { formatDateTime, humanize } from '../lib/format.js';
@@ -8,6 +8,7 @@ import {
   Button,
   Card,
   CardHeader,
+  ConfirmDialog,
   Field,
   Input,
   LoadingState,
@@ -19,7 +20,7 @@ import {
 } from '../components/ui.jsx';
 
 export function AccessControlPage() {
-  const { hasPermission } = useAuth();
+  const { user: currentUser, hasPermission } = useAuth();
   const canManage = hasPermission('roles:manage');
   const canAudit = hasPermission('audit:read');
   const toast = useToast();
@@ -36,6 +37,9 @@ export function AccessControlPage() {
 
   const [roleModal, setRoleModal] = useState(false);
   const [roleForm, setRoleForm] = useState({ name: '', description: '' });
+  const [toggleUserTarget, setToggleUserTarget] = useState(null);
+  const [deleteRoleTarget, setDeleteRoleTarget] = useState(null);
+  const [auditFilter, setAuditFilter] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -122,6 +126,35 @@ export function AccessControlPage() {
     }
   };
 
+  const handleToggleUserStatus = async () => {
+    if (!toggleUserTarget) return;
+    try {
+      await api.patch(`/rbac/users/${toggleUserTarget.id}/status`, {
+        isActive: !toggleUserTarget.isActive,
+      });
+      toast.success(`${toggleUserTarget.email} ${toggleUserTarget.isActive ? 'deactivated' : 'activated'}`);
+      setToggleUserTarget(null);
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+      setToggleUserTarget(null);
+    }
+  };
+
+  const handleDeleteRole = async () => {
+    if (!deleteRoleTarget) return;
+    try {
+      await api.del(`/rbac/roles/${deleteRoleTarget.id}`);
+      toast.success(`Deleted role "${deleteRoleTarget.name}"`);
+      setDeleteRoleTarget(null);
+      setSelectedRoleId('');
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+      setDeleteRoleTarget(null);
+    }
+  };
+
   const selectedRole = roles.find((r) => r.id === selectedRoleId);
 
   return (
@@ -169,7 +202,22 @@ export function AccessControlPage() {
                     <ShieldCheck className="h-4 w-4 text-teal-700" />
                     {role.name}
                   </span>
-                  {role.isSystem && <Badge variant="neutral">System</Badge>}
+                  {role.isSystem ? (
+                    <Badge variant="neutral">System</Badge>
+                  ) : (
+                    canManage && role.userCount === 0 && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`Delete ${role.name}`}
+                        onClick={(e) => { e.stopPropagation(); setDeleteRoleTarget(role); }}
+                        onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); setDeleteRoleTarget(role); } }}
+                        className="text-slate-400 hover:text-rose-600 p-1"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </span>
+                    )
+                  )}
                 </div>
                 <p className="text-xs text-slate-500 mt-1">{role.description}</p>
                 <p className="text-[11px] font-medium text-teal-800 mt-2">
@@ -184,7 +232,7 @@ export function AccessControlPage() {
               title={selectedRole ? `${selectedRole.name} Permissions` : 'Permissions'}
               subtitle={`${draftPermIds.size} selected`}
               action={
-                canManage && selectedRole && (
+                canManage && selectedRole && selectedRole.slug !== 'super-admin' && (
                   <Button size="sm" loading={saving} onClick={savePermissions}>
                     <Save className="h-3.5 w-3.5" /> Save Permissions
                   </Button>
@@ -209,8 +257,8 @@ export function AccessControlPage() {
                         >
                           <input
                             type="checkbox"
-                            disabled={!canManage}
-                            checked={checked}
+                            disabled={!canManage || selectedRole?.slug === 'super-admin'}
+                            checked={selectedRole?.slug === 'super-admin' ? true : checked}
                             onChange={() => togglePerm(p.id)}
                             className="mt-0.5 rounded border-slate-300 text-teal-700"
                           />
@@ -248,7 +296,20 @@ export function AccessControlPage() {
                       <p className="text-xs text-slate-500">{u.email}</p>
                     </td>
                     <td className="px-4 py-3">
-                      <Badge variant={u.isActive ? 'success' : 'danger'}>{u.isActive ? 'Active' : 'Disabled'}</Badge>
+                      <div className="flex items-center gap-2">
+                        <Badge variant={u.isActive ? 'success' : 'danger'}>{u.isActive ? 'Active' : 'Disabled'}</Badge>
+                        {canManage && u.id !== currentUser?.id && (
+                          <button
+                            type="button"
+                            aria-label={u.isActive ? `Deactivate ${u.email}` : `Activate ${u.email}`}
+                            title={u.isActive ? 'Disable account' : 'Enable account'}
+                            onClick={() => setToggleUserTarget(u)}
+                            className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                          >
+                            <Power className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex flex-wrap gap-1.5">
@@ -279,31 +340,74 @@ export function AccessControlPage() {
           </div>
         </Card>
       ) : (
-        <Card className="overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-500 uppercase">
-                <tr>
-                  <th className="px-5 py-3">Timestamp</th>
-                  <th className="px-4 py-3">Actor</th>
-                  <th className="px-4 py-3">Action</th>
-                  <th className="px-4 py-3">Summary</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {logs.map((log) => (
-                  <tr key={log.id} className="hover:bg-slate-50/60">
-                    <td className="px-5 py-3 text-xs text-slate-500 whitespace-nowrap">{formatDateTime(log.createdAt)}</td>
-                    <td className="px-4 py-3 text-xs font-medium text-slate-800">{log.actorEmail || 'system'}</td>
-                    <td className="px-4 py-3"><Badge variant="neutral">{log.action}</Badge></td>
-                    <td className="px-4 py-3 text-xs text-slate-700">{log.summary}</td>
+        <div className="space-y-3">
+          <Input
+            className="max-w-sm"
+            placeholder="Filter logs by action, actor, or summary..."
+            value={auditFilter}
+            onChange={(e) => setAuditFilter(e.target.value)}
+          />
+          <Card className="overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-500 uppercase">
+                  <tr>
+                    <th className="px-5 py-3">Timestamp</th>
+                    <th className="px-4 py-3">Actor</th>
+                    <th className="px-4 py-3">Action</th>
+                    <th className="px-4 py-3">Summary</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Card>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {logs
+                    .filter((log) => {
+                      const q = auditFilter.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        String(log.action || '').toLowerCase().includes(q) ||
+                        String(log.actorEmail || '').toLowerCase().includes(q) ||
+                        String(log.summary || '').toLowerCase().includes(q)
+                      );
+                    })
+                    .map((log) => (
+                      <tr key={log.id} className="hover:bg-slate-50/60">
+                        <td className="px-5 py-3 text-xs text-slate-500 whitespace-nowrap">{formatDateTime(log.createdAt)}</td>
+                        <td className="px-4 py-3 text-xs font-medium text-slate-800">{log.actorEmail || 'system'}</td>
+                        <td className="px-4 py-3"><Badge variant="neutral">{log.action}</Badge></td>
+                        <td className="px-4 py-3 text-xs text-slate-700">{log.summary}</td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(toggleUserTarget)}
+        onClose={() => setToggleUserTarget(null)}
+        onConfirm={handleToggleUserStatus}
+        title={toggleUserTarget?.isActive ? 'Disable User Account?' : 'Enable User Account?'}
+        message={
+          toggleUserTarget
+            ? toggleUserTarget.isActive
+              ? `Disable ${toggleUserTarget.email} and revoke all active refresh sessions immediately?`
+              : `Re-enable login access for ${toggleUserTarget.email}?`
+            : ''
+        }
+        confirmLabel={toggleUserTarget?.isActive ? 'Disable Account' : 'Enable Account'}
+        variant={toggleUserTarget?.isActive ? 'danger' : 'primary'}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteRoleTarget)}
+        onClose={() => setDeleteRoleTarget(null)}
+        onConfirm={handleDeleteRole}
+        title="Delete Custom Role?"
+        message={deleteRoleTarget ? `Permanently delete custom role "${deleteRoleTarget.name}"?` : ''}
+        confirmLabel="Delete Role"
+      />
 
       <Modal
         open={roleModal}

@@ -7,6 +7,7 @@ import {
   CalendarDays,
   CalendarOff,
   Clock3,
+  Laptop,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -45,7 +46,8 @@ const NAV_GROUPS = [
     title: 'Employee Lifecycle',
     items: [
       { to: '/recruitment', label: 'Recruitment', icon: Briefcase, perm: 'recruitment:read' },
-      { to: '/onboarding', label: 'Onboarding', icon: UserCheck, perm: 'onboarding:read' },
+      { to: '/onboarding', label: 'Onboarding', icon: UserCheck, anyOf: ['onboarding:read_own', 'onboarding:read'] },
+      { to: '/assets', label: 'Assets & Devices', icon: Laptop, anyOf: ['assets:read_own', 'assets:read_all', 'assets:manage'] },
       { to: '/offboarding', label: 'Offboarding', icon: UserMinus, perm: 'offboarding:read' },
     ],
   },

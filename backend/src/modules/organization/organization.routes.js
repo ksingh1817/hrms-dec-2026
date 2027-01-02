@@ -8,7 +8,8 @@ import { toUtcDateOnly } from '../../utils/dates.js';
 import { initializeEmployeeLeaveQuotas } from '../../utils/policyHelper.js';
 import { buildPaginationMeta, parsePagination } from '../../utils/pagination.js';
 import { recordAuditLog } from '../../utils/audit.js';
-import { authenticate } from '../../middleware/auth.js';
+import { nextEmployeeCode, sanitizeEmployee } from '../../utils/scoping.js';
+import { authenticate, invalidateAuthCache } from '../../middleware/auth.js';
 import { requirePermission } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
 
@@ -216,12 +217,17 @@ router.get(
 
     res.json({
       success: true,
-      data: items.map((emp) => ({
-        ...emp,
-        currentShift: emp.shiftAssignments[0]?.shift || null,
-        customWeekendDays: emp.shiftAssignments[0]?.customWeekendDays || [],
-        roles: emp.user?.roles.map((r) => r.role) || [],
-      })),
+      data: items.map((emp) =>
+        sanitizeEmployee(
+          {
+            ...emp,
+            currentShift: emp.shiftAssignments[0]?.shift || null,
+            customWeekendDays: emp.shiftAssignments[0]?.customWeekendDays || [],
+            roles: emp.user?.roles.map((r) => r.role) || [],
+          },
+          req.user
+        )
+      ),
       meta: buildPaginationMeta(total, page, limit),
     });
   })
@@ -262,10 +268,18 @@ router.get(
           include: { components: { include: { component: true } } },
           take: 1,
         },
+        assetAllocations: {
+          orderBy: { allocatedAt: 'desc' },
+          include: {
+            asset: {
+              include: { category: { select: { name: true, code: true } } },
+            },
+          },
+        },
       },
     });
     if (!emp) throw AppError.notFound('Employee not found');
-    res.json({ success: true, data: emp });
+    res.json({ success: true, data: sanitizeEmployee(emp, req.user) });
   })
 );
 
@@ -279,10 +293,8 @@ router.post(
     const joinDate = toUtcDateOnly(payload.joinDate);
     if (!joinDate) throw AppError.badRequest('Invalid join date');
 
-    const empCount = await prisma.employee.count();
-    const employeeCode = payload.employeeCode || `EMP-${1001 + empCount + Math.floor(Math.random() * 90)}`;
-
     const employee = await prisma.$transaction(async (tx) => {
+      const employeeCode = payload.employeeCode || (await nextEmployeeCode(tx));
       const created = await tx.employee.create({
         data: {
           employeeCode,
@@ -387,14 +399,37 @@ router.patch(
     delete data.shiftId;
     delete data.baseSalary;
 
+    if (data.status && ['EXITED', 'TERMINATED'].includes(data.status)) {
+      throw AppError.badRequest('Use the Offboarding workflow to exit or terminate an employee so access and assets are cleared properly.');
+    }
+
     if (data.joinDate) data.joinDate = toUtcDateOnly(data.joinDate);
     if (data.dateOfBirth) data.dateOfBirth = toUtcDateOnly(data.dateOfBirth);
     if (data.email) data.email = data.email.trim().toLowerCase();
 
-    const updated = await prisma.employee.update({
-      where: { id: req.params.id },
-      data,
-      include: { department: true, designation: true },
+    const updated = await prisma.$transaction(async (tx) => {
+      const existing = await tx.employee.findUnique({
+        where: { id: req.params.id },
+        include: { user: true },
+      });
+      if (!existing) throw AppError.notFound('Employee not found');
+
+      const emp = await tx.employee.update({
+        where: { id: req.params.id },
+        data,
+        include: { department: true, designation: true },
+      });
+
+      // Keep login User.email synchronized when Employee.email changes
+      if (data.email && existing.user && data.email !== existing.user.email) {
+        await tx.user.update({
+          where: { id: existing.user.id },
+          data: { email: data.email },
+        });
+        invalidateAuthCache(existing.user.id);
+      }
+
+      return emp;
     });
 
     await recordAuditLog({

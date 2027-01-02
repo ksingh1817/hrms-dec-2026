@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma } from '../../config/prisma.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/AppError.js';
-import { calculateWorkingDays, getMonthRangeUtc, round2, toUtcDateOnly } from '../../utils/dates.js';
+import { calculateClippedWorkingDays, calculateWorkingDays, getMonthRangeUtc, round2, toUtcDateOnly } from '../../utils/dates.js';
 import { computePayslipBreakdown } from '../../utils/domainLogic.js';
 import { getActivePolicy, resolveEmployeeShift } from '../../utils/policyHelper.js';
 import { recordAuditLog } from '../../utils/audit.js';
@@ -237,14 +237,28 @@ router.post(
 
         const shiftInfo = await resolveEmployeeShift(emp.id, periodStart);
         const weekendDays = shiftInfo.weekendDaysOverride || policy?.weekendDays || [0, 6];
+        const holidays = policy?.holidays || [];
         const workCal = calculateWorkingDays({
           startDate: periodStart,
           endDate: periodEnd,
           weekendDays,
-          holidays: policy?.holidays || [],
+          holidays,
         });
 
-        const [attendance, approvedLeaves] = await Promise.all([
+        // Mid-month joiner / exit proration!
+        const activeStart = emp.joinDate && emp.joinDate > periodStart ? emp.joinDate : periodStart;
+        const activeEnd = emp.exitDate && emp.exitDate < periodEnd ? emp.exitDate : periodEnd;
+        const activeWorkingDays =
+          activeEnd < activeStart
+            ? 0
+            : calculateWorkingDays({
+                startDate: activeStart,
+                endDate: activeEnd,
+                weekendDays,
+                holidays,
+              }).workingDays;
+
+        const [attendance, approvedLeaves, assetFeesAgg] = await Promise.all([
           tx.attendanceRecord.findMany({
             where: { employeeId: emp.id, date: { gte: periodStart, lte: periodEnd } },
           }),
@@ -257,33 +271,63 @@ router.post(
             },
             include: { leaveType: true },
           }),
+          tx.assetAllocation.aggregate({
+            where: { employeeId: emp.id, damageFee: { gt: 0 }, payrollDeductionApplied: false },
+            _sum: { damageFee: true },
+          }),
         ]);
 
         const overtimeMinutes = attendance.reduce((sum, r) => sum + (r.overtimeMinutes || 0), 0);
+        // Count unexcused ABSENT & HALF_DAY records (excluding SYSTEM leave markers)
+        const absentDays = attendance.reduce((sum, r) => {
+          if (r.status === 'ABSENT') return sum + 1;
+          if (r.status === 'HALF_DAY' && r.source !== 'SYSTEM') return sum + 0.5;
+          return sum;
+        }, 0);
+
         let paidLeaveDays = 0;
         let unpaidLeaveDays = 0;
         let overdrawnLeaveDays = 0;
 
+        // Clip cross-month leaves strictly to days falling inside [periodStart, periodEnd]!
         for (const lr of approvedLeaves) {
+          const clippedDays = calculateClippedWorkingDays({
+            startDate: lr.startDate,
+            endDate: lr.endDate,
+            windowStart: periodStart,
+            windowEnd: periodEnd,
+            weekendDays,
+            holidays,
+            isHalfDay: lr.isHalfDay,
+          });
+          if (clippedDays <= 0) continue;
           if (!lr.leaveType.isPaid) {
-            unpaidLeaveDays += lr.totalDays;
+            unpaidLeaveDays += clippedDays;
           } else {
-            paidLeaveDays += lr.paidDays;
-            overdrawnLeaveDays += lr.overdrawnDays;
+            const ratio = lr.totalDays > 0 ? clippedDays / lr.totalDays : 1;
+            paidLeaveDays += round2(lr.paidDays * ratio);
+            overdrawnLeaveDays += round2(lr.overdrawnDays * ratio);
           }
         }
 
-        const presentDays = Math.max(0, workCal.workingDays - paidLeaveDays - unpaidLeaveDays - overdrawnLeaveDays);
+        const assetDamageFee = round2(assetFeesAgg._sum.damageFee || 0);
+        const presentDays = Math.max(
+          0,
+          activeWorkingDays - paidLeaveDays - unpaidLeaveDays - overdrawnLeaveDays - absentDays
+        );
 
         const calc = computePayslipBreakdown({
           baseSalary: activeSalary.baseSalary,
           components: activeSalary.components,
           workingDays: workCal.workingDays,
+          activeWorkingDays,
           presentDays,
           paidLeaveDays,
           unpaidLeaveDays,
+          absentDays,
           overdrawnLeaveDays,
           overtimeMinutes,
+          assetDamageFee,
           workHoursPerDay: policy?.workHoursPerDay || 8,
           overtimeRateMultiplier: policy?.overtimeRateMultiplier || 1.5,
         });
@@ -366,6 +410,20 @@ router.post(
     }
     const updated = await prisma.$transaction(async (tx) => {
       await tx.payslip.updateMany({ where: { payrollRunId: run.id }, data: { status: 'PAID' } });
+      // Mark any pending asset damage fees deducted in this run as applied
+      const slips = await tx.payslip.findMany({
+        where: { payrollRunId: run.id },
+        select: { employeeId: true, deductionsBreakdown: true },
+      });
+      const feeEmpIds = slips
+        .filter((s) => Array.isArray(s.deductionsBreakdown) && s.deductionsBreakdown.some((d) => d.code === 'ASSET_FEE'))
+        .map((s) => s.employeeId);
+      if (feeEmpIds.length > 0) {
+        await tx.assetAllocation.updateMany({
+          where: { employeeId: { in: feeEmpIds }, damageFee: { gt: 0 }, payrollDeductionApplied: false },
+          data: { payrollDeductionApplied: true },
+        });
+      }
       return tx.payrollRun.update({
         where: { id: run.id },
         data: { status: 'PAID', paidAt: new Date() },
@@ -379,6 +437,28 @@ router.post(
       summary: `Marked payroll run ${run.runCode} as PAID.`,
     });
     res.json({ success: true, data: updated });
+  })
+);
+
+// Delete draft payroll run so HR can regenerate after fixing attendance/leaves
+router.delete(
+  '/runs/:id',
+  requirePermission('payroll:manage'),
+  asyncHandler(async (req, res) => {
+    const run = await prisma.payrollRun.findUnique({ where: { id: req.params.id } });
+    if (!run) throw AppError.notFound('Payroll run not found');
+    if (run.status !== 'DRAFT') {
+      throw AppError.badRequest('Only DRAFT payroll runs can be deleted');
+    }
+    await prisma.payrollRun.delete({ where: { id: run.id } });
+    await recordAuditLog({
+      req,
+      action: 'PAYROLL_DRAFT_DELETED',
+      entityType: 'PayrollRun',
+      entityId: run.id,
+      summary: `Deleted draft payroll run ${run.runCode}.`,
+    });
+    res.json({ success: true, message: 'Draft payroll run deleted' });
   })
 );
 

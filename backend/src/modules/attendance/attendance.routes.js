@@ -3,9 +3,10 @@ import { z } from 'zod';
 import { prisma } from '../../config/prisma.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/AppError.js';
-import { formatIsoDate, getMonthRangeUtc, toUtcDateOnly } from '../../utils/dates.js';
+import { formatIsoDate, getMonthRangeUtc, toDateOnlyInTimezone, toUtcDateOnly } from '../../utils/dates.js';
 import { evaluateAttendance } from '../../utils/domainLogic.js';
 import { getActivePolicy, resolveEmployeeShift } from '../../utils/policyHelper.js';
+import { assertNotSelfAction, getAccessibleEmployeeIds } from '../../utils/scoping.js';
 import { recordAuditLog } from '../../utils/audit.js';
 import { authenticate } from '../../middleware/auth.js';
 import { hasPermission, requireAnyPermission, requirePermission } from '../../middleware/rbac.js';
@@ -49,25 +50,44 @@ router.get(
     if (!req.user.employeeId) {
       return res.json({ success: true, data: { record: null, shift: null, policy: null } });
     }
-    const today = toUtcDateOnly(new Date());
-    const [record, shiftInfo, policy] = await Promise.all([
+    const policy = await getActivePolicy();
+    const tz = policy?.timezone || 'UTC';
+    const today = toDateOnlyInTimezone(new Date(), tz);
+    const yesterday = new Date(today.getTime() - 86400000);
+
+    // Prefer an active open session (handles overnight shifts crossing midnight!)
+    const [openSession, todayRecord, shiftInfo] = await Promise.all([
+      prisma.attendanceRecord.findFirst({
+        where: {
+          employeeId: req.user.employeeId,
+          clockIn: { not: null },
+          clockOut: null,
+          date: { gte: yesterday },
+        },
+        orderBy: { date: 'desc' },
+        include: { shift: true },
+      }),
       prisma.attendanceRecord.findUnique({
         where: { employeeId_date: { employeeId: req.user.employeeId, date: today } },
         include: { shift: true },
       }),
       resolveEmployeeShift(req.user.employeeId, today),
-      getActivePolicy(),
     ]);
+
+    const record = openSession || todayRecord;
 
     res.json({
       success: true,
       data: {
         date: formatIsoDate(today),
+        timezone: tz,
         record,
+        isOpenOvernight: Boolean(openSession && formatIsoDate(openSession.date) !== formatIsoDate(today)),
         shift: shiftInfo.shift,
         weekendDays: shiftInfo.weekendDaysOverride || policy?.weekendDays || [0, 6],
         policy: policy
           ? {
+              timezone: policy.timezone,
               weekendDays: policy.weekendDays,
               workHoursPerDay: policy.workHoursPerDay,
               defaultGraceMinutes: policy.defaultGraceMinutes,
@@ -88,7 +108,20 @@ router.post(
     if (!employeeId) throw AppError.badRequest('No employee profile linked to this account');
 
     const now = new Date();
-    const today = toUtcDateOnly(now);
+    const policy = await getActivePolicy();
+    const today = toDateOnlyInTimezone(now, policy?.timezone || 'UTC');
+
+    const openPrior = await prisma.attendanceRecord.findFirst({
+      where: {
+        employeeId,
+        clockIn: { not: null },
+        clockOut: null,
+        date: { gte: new Date(today.getTime() - 86400000) },
+      },
+    });
+    if (openPrior) {
+      throw AppError.conflict(`You already have an open shift from ${formatIsoDate(openPrior.date)}. Please clock out first.`);
+    }
 
     const existing = await prisma.attendanceRecord.findUnique({
       where: { employeeId_date: { employeeId, date: today } },
@@ -97,10 +130,7 @@ router.post(
       throw AppError.conflict('You have already clocked in today');
     }
 
-    const [policy, shiftInfo] = await Promise.all([
-      getActivePolicy(),
-      resolveEmployeeShift(employeeId, today),
-    ]);
+    const shiftInfo = await resolveEmployeeShift(employeeId, today);
 
     const evaluation = evaluateAttendance({
       date: today,
@@ -159,25 +189,35 @@ router.post(
     if (!employeeId) throw AppError.badRequest('No employee profile linked to this account');
 
     const now = new Date();
-    const today = toUtcDateOnly(now);
+    const policy = await getActivePolicy();
+    const today = toDateOnlyInTimezone(now, policy?.timezone || 'UTC');
+    const lookbackDate = new Date(today.getTime() - 2 * 86400000);
 
-    const existing = await prisma.attendanceRecord.findUnique({
-      where: { employeeId_date: { employeeId, date: today } },
+    // Find latest open clock-in session (supports overnight shifts ending on the next day!)
+    const existing = await prisma.attendanceRecord.findFirst({
+      where: {
+        employeeId,
+        clockIn: { not: null },
+        clockOut: null,
+        date: { gte: lookbackDate, lte: today },
+      },
+      orderBy: { date: 'desc' },
     });
-    if (!existing?.clockIn) {
+
+    if (!existing) {
+      const todayCompleted = await prisma.attendanceRecord.findUnique({
+        where: { employeeId_date: { employeeId, date: today } },
+      });
+      if (todayCompleted?.clockOut) {
+        throw AppError.conflict('You have already clocked out today');
+      }
       throw AppError.badRequest('Please clock in first before clocking out');
     }
-    if (existing.clockOut) {
-      throw AppError.conflict('You have already clocked out today');
-    }
 
-    const [policy, shiftInfo] = await Promise.all([
-      getActivePolicy(),
-      resolveEmployeeShift(employeeId, today),
-    ]);
+    const shiftInfo = await resolveEmployeeShift(employeeId, existing.date);
 
     const evaluation = evaluateAttendance({
-      date: today,
+      date: existing.date,
       clockIn: existing.clockIn,
       clockOut: now,
       shift: shiftInfo.shift,
@@ -210,9 +250,13 @@ router.post(
 
 router.get(
   '/records',
-  requireAnyPermission('attendance:read_own', 'attendance:read_all'),
+  requireAnyPermission('attendance:read_own', 'attendance:read_team', 'attendance:read_all'),
   asyncHandler(async (req, res) => {
-    const canReadAll = hasPermission(req.user, 'attendance:read_all');
+    const accessibleIds = await getAccessibleEmployeeIds(
+      req.user,
+      'attendance:read_all',
+      'attendance:read_team'
+    );
     const year = Number(req.query.year || new Date().getUTCFullYear());
     const month = Number(req.query.month || new Date().getUTCMonth() + 1);
     const { periodStart, periodEnd } = getMonthRangeUtc(year, month);
@@ -221,9 +265,17 @@ router.get(
       date: { gte: periodStart, lte: periodEnd },
     };
 
-    if (!canReadAll || req.query.scope === 'me') {
-      if (!req.user.employeeId) return res.json({ success: true, data: [] });
+    if (req.query.scope === 'me') {
+      if (!req.user.employeeId) return res.json({ success: true, data: { records: [], summary: {}, period: { year, month } } });
       where.employeeId = req.user.employeeId;
+    } else if (accessibleIds !== null) {
+      if (req.query.employeeId) {
+        const reqId = String(req.query.employeeId);
+        if (!accessibleIds.includes(reqId)) throw AppError.forbidden('You can only view attendance for your team');
+        where.employeeId = reqId;
+      } else {
+        where.employeeId = { in: accessibleIds };
+      }
     } else if (req.query.employeeId) {
       where.employeeId = String(req.query.employeeId);
     }
@@ -334,13 +386,19 @@ router.post(
 // Regularization Requests
 router.get(
   '/regularizations',
-  requireAnyPermission('attendance:read_own', 'attendance:read_all', 'attendance:manage'),
+  requireAnyPermission('attendance:read_own', 'attendance:read_team', 'attendance:read_all', 'attendance:manage'),
   asyncHandler(async (req, res) => {
-    const canViewAll = hasPermission(req.user, 'attendance:read_all') || hasPermission(req.user, 'attendance:manage');
+    const accessibleIds = await getAccessibleEmployeeIds(
+      req.user,
+      'attendance:read_all',
+      'attendance:read_team'
+    );
     const where = {};
-    if (!canViewAll || req.query.scope === 'me') {
+    if (req.query.scope === 'me') {
       if (!req.user.employeeId) return res.json({ success: true, data: [] });
       where.employeeId = req.user.employeeId;
+    } else if (accessibleIds !== null) {
+      where.employeeId = { in: accessibleIds };
     }
     if (req.query.status) where.status = String(req.query.status);
 
@@ -375,6 +433,14 @@ router.post(
       throw AppError.badRequest('Requested clock-out must be after clock-in');
     }
 
+    const policy = await getActivePolicy();
+    const maxDays = Number(policy?.attendanceRegularizationDays || 7);
+    const today = toDateOnlyInTimezone(new Date(), policy?.timezone || 'UTC');
+    const diffDays = Math.floor((today.getTime() - date.getTime()) / 86400000);
+    if (diffDays > maxDays) {
+      throw AppError.badRequest(`Regularization requests must be submitted within ${maxDays} days of the attendance date.`);
+    }
+
     const existingRecord = await prisma.attendanceRecord.findUnique({
       where: { employeeId_date: { employeeId: req.user.employeeId, date } },
     });
@@ -403,6 +469,17 @@ router.post(
       where: { id: req.params.id },
     });
     if (!reg) throw AppError.notFound('Regularization request not found');
+    assertNotSelfAction(req.user, reg.employeeId, 'review');
+
+    const accessibleIds = await getAccessibleEmployeeIds(
+      req.user,
+      'attendance:read_all',
+      'attendance:read_team'
+    );
+    if (accessibleIds !== null && !accessibleIds.includes(reg.employeeId)) {
+      throw AppError.forbidden('You can only review regularization requests for your team');
+    }
+
     if (reg.status !== 'PENDING') {
       throw AppError.badRequest(`Request is already ${reg.status}`);
     }

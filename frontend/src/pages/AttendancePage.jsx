@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Check, Clock3, FileEdit, Home, X } from 'lucide-react';
+import { Check, Clock3, FileEdit, Home, Plus, X } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import {
@@ -7,6 +7,7 @@ import {
   formatDuration,
   formatTime,
   formatWeekendLabel,
+  getCurrentPeriod,
   humanize,
   MONTHS,
   statusBadgeVariant,
@@ -15,13 +16,13 @@ import {
   Badge,
   Button,
   Card,
-  CardHeader,
   EmptyState,
   Field,
   Input,
   LoadingState,
   Modal,
   PageHeader,
+  ReasonDialog,
   Select,
   Tabs,
   Textarea,
@@ -30,14 +31,15 @@ import {
 
 export function AttendancePage() {
   const { user, hasPermission } = useAuth();
-  const canReadAll = hasPermission('attendance:read_all');
+  const canReadAll = hasPermission('attendance:read_all') || hasPermission('attendance:read_team');
   const canManage = hasPermission('attendance:manage');
   const toast = useToast();
+  const cur = getCurrentPeriod();
 
   const [tab, setTab] = useState('logs');
   const [scope, setScope] = useState(canReadAll ? 'all' : 'me');
-  const [month, setMonth] = useState(12);
-  const [year, setYear] = useState(2026);
+  const [month, setMonth] = useState(cur.month);
+  const [year, setYear] = useState(cur.year);
   const [todayData, setTodayData] = useState(null);
   const [recordsData, setRecordsData] = useState({ records: [], summary: {} });
   const [regs, setRegs] = useState([]);
@@ -45,30 +47,44 @@ export function AttendancePage() {
   const [loading, setLoading] = useState(true);
   const [clockBusy, setClockBusy] = useState(false);
   const [regModal, setRegModal] = useState(false);
+  const [manualModal, setManualModal] = useState(false);
+  const [employees, setEmployees] = useState([]);
+  const [reviewDialog, setReviewDialog] = useState(null); // { reg, action }
   const [regForm, setRegForm] = useState({
-    date: '2026-12-28',
-    requestedClockIn: '2026-12-28T09:00',
-    requestedClockOut: '2026-12-28T18:00',
+    date: cur.isoDate,
+    requestedClockIn: `${cur.isoDate}T09:00`,
+    requestedClockOut: `${cur.isoDate}T18:00`,
     reason: '',
+  });
+  const [manualForm, setManualForm] = useState({
+    employeeId: '',
+    date: cur.isoDate,
+    clockIn: `${cur.isoDate}T09:00`,
+    clockOut: `${cur.isoDate}T18:00`,
+    status: '',
+    notes: '',
   });
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [tRes, rRes, regRes] = await Promise.all([
+      const reqs = [
         api.get('/attendance/today'),
         api.get(`/attendance/records?year=${year}&month=${month}&scope=${scope}`),
         api.get('/attendance/regularizations'),
-      ]);
+      ];
+      if (canManage) reqs.push(api.get('/org/employees'));
+      const [tRes, rRes, regRes, eRes] = await Promise.all(reqs);
       setTodayData(tRes.data);
       setRecordsData(rRes.data);
       setRegs(regRes.data || []);
+      if (eRes) setEmployees(eRes.data || []);
     } catch (err) {
       toast.error(err.message);
     } finally {
       setLoading(false);
     }
-  }, [year, month, scope, toast]);
+  }, [year, month, scope, canManage, toast]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -87,7 +103,8 @@ export function AttendancePage() {
     }
   };
 
-  const submitReg = async () => {
+  const submitReg = async (e) => {
+    e.preventDefault();
     try {
       await api.post('/attendance/regularizations', {
         date: regForm.date,
@@ -103,10 +120,33 @@ export function AttendancePage() {
     }
   };
 
-  const reviewReg = async (id, action) => {
+  const submitManual = async (e) => {
+    e.preventDefault();
     try {
-      await api.post(`/attendance/regularizations/${id}/review`, { action });
-      toast.success(`Regularization ${action.toLowerCase()}d`);
+      await api.post('/attendance/manual', {
+        employeeId: manualForm.employeeId,
+        date: manualForm.date,
+        clockIn: manualForm.clockIn ? new Date(manualForm.clockIn).toISOString() : null,
+        clockOut: manualForm.clockOut ? new Date(manualForm.clockOut).toISOString() : null,
+        status: manualForm.status || undefined,
+        notes: manualForm.notes || null,
+      });
+      toast.success('Manual attendance recorded');
+      setManualModal(false);
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+    }
+  };
+
+  const reviewReg = async (comment) => {
+    if (!reviewDialog) return;
+    try {
+      await api.post(`/attendance/regularizations/${reviewDialog.reg.id}/review`, {
+        action: reviewDialog.action,
+        reviewComment: comment || null,
+      });
+      toast.success(`Regularization ${reviewDialog.action.toLowerCase()}d`);
       await load();
     } catch (err) {
       toast.error(err.message);
@@ -121,11 +161,18 @@ export function AttendancePage() {
         title="Attendance & Regularizations"
         subtitle="Track daily check-ins, policy-evaluated late/overtime hours, and correction approvals."
         actions={
-          hasPermission('attendance:clock') && user?.employeeId && (
-            <Button variant="secondary" onClick={() => setRegModal(true)}>
-              <FileEdit className="h-4 w-4" /> Request Regularization
-            </Button>
-          )
+          <div className="flex flex-wrap gap-2">
+            {canManage && (
+              <Button variant="secondary" onClick={() => setManualModal(true)}>
+                <Plus className="h-4 w-4" /> Manual Entry
+              </Button>
+            )}
+            {hasPermission('attendance:clock') && user?.employeeId && (
+              <Button variant="secondary" onClick={() => setRegModal(true)}>
+                <FileEdit className="h-4 w-4" /> Request Regularization
+              </Button>
+            )}
+          </div>
         }
       />
 
@@ -280,47 +327,49 @@ export function AttendancePage() {
           {regs.length === 0 ? (
             <EmptyState icon={FileEdit} title="No regularization requests" />
           ) : (
-            <table className="w-full text-left text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-500 uppercase">
-                <tr>
-                  <th className="px-5 py-3">Employee</th>
-                  <th className="px-4 py-3">Date</th>
-                  <th className="px-4 py-3">Requested Time</th>
-                  <th className="px-4 py-3">Reason</th>
-                  <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {regs.map((reg) => (
-                  <tr key={reg.id} className="hover:bg-slate-50/60">
-                    <td className="px-5 py-3 font-medium text-slate-900">
-                      {reg.employee.firstName} {reg.employee.lastName}
-                    </td>
-                    <td className="px-4 py-3 text-xs">{formatDate(reg.date)}</td>
-                    <td className="px-4 py-3 text-xs font-mono">
-                      {formatTime(reg.requestedClockIn)} → {formatTime(reg.requestedClockOut)}
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-600 max-w-xs truncate">{reg.reason}</td>
-                    <td className="px-4 py-3">
-                      <Badge variant={statusBadgeVariant(reg.status)}>{reg.status}</Badge>
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      {canManage && reg.status === 'PENDING' && (
-                        <div className="inline-flex gap-1.5">
-                          <Button size="xs" variant="subtle" onClick={() => reviewReg(reg.id, 'APPROVE')}>
-                            <Check className="h-3.5 w-3.5" /> Approve
-                          </Button>
-                          <Button size="xs" variant="ghost" onClick={() => reviewReg(reg.id, 'REJECT')}>
-                            <X className="h-3.5 w-3.5 text-rose-600" />
-                          </Button>
-                        </div>
-                      )}
-                    </td>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-500 uppercase">
+                  <tr>
+                    <th className="px-5 py-3">Employee</th>
+                    <th className="px-4 py-3">Date</th>
+                    <th className="px-4 py-3">Requested Time</th>
+                    <th className="px-4 py-3">Reason</th>
+                    <th className="px-4 py-3">Status</th>
+                    <th className="px-4 py-3 text-right">Actions</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {regs.map((reg) => (
+                    <tr key={reg.id} className="hover:bg-slate-50/60">
+                      <td className="px-5 py-3 font-medium text-slate-900">
+                        {reg.employee.firstName} {reg.employee.lastName}
+                      </td>
+                      <td className="px-4 py-3 text-xs">{formatDate(reg.date)}</td>
+                      <td className="px-4 py-3 text-xs font-mono">
+                        {formatTime(reg.requestedClockIn)} → {formatTime(reg.requestedClockOut)}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-600 max-w-xs truncate">{reg.reason}</td>
+                      <td className="px-4 py-3">
+                        <Badge variant={statusBadgeVariant(reg.status)}>{reg.status}</Badge>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        {canManage && reg.status === 'PENDING' && reg.employeeId !== user?.employeeId && (
+                          <div className="inline-flex gap-1.5">
+                            <Button size="xs" variant="subtle" onClick={() => setReviewDialog({ reg, action: 'APPROVE' })}>
+                              <Check className="h-3.5 w-3.5" /> Approve
+                            </Button>
+                            <Button size="xs" variant="ghost" aria-label="Reject regularization" onClick={() => setReviewDialog({ reg, action: 'REJECT' })}>
+                              <X className="h-3.5 w-3.5 text-rose-600" />
+                            </Button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </Card>
       )}
@@ -332,27 +381,81 @@ export function AttendancePage() {
         footer={
           <>
             <Button variant="secondary" onClick={() => setRegModal(false)}>Cancel</Button>
-            <Button onClick={submitReg}>Submit Request</Button>
+            <Button type="submit" form="reg-form">Submit Request</Button>
           </>
         }
       >
-        <div className="space-y-4">
+        <form id="reg-form" onSubmit={submitReg} className="space-y-4">
           <Field label="Date" required>
-            <Input type="date" value={regForm.date} onChange={(e) => setRegForm({ ...regForm, date: e.target.value })} />
+            <Input type="date" value={regForm.date} onChange={(e) => setRegForm({ ...regForm, date: e.target.value })} required />
           </Field>
           <div className="grid grid-cols-2 gap-3">
             <Field label="Requested Clock In" required>
-              <Input type="datetime-local" value={regForm.requestedClockIn} onChange={(e) => setRegForm({ ...regForm, requestedClockIn: e.target.value })} />
+              <Input type="datetime-local" value={regForm.requestedClockIn} onChange={(e) => setRegForm({ ...regForm, requestedClockIn: e.target.value })} required />
             </Field>
             <Field label="Requested Clock Out" required>
-              <Input type="datetime-local" value={regForm.requestedClockOut} onChange={(e) => setRegForm({ ...regForm, requestedClockOut: e.target.value })} />
+              <Input type="datetime-local" value={regForm.requestedClockOut} onChange={(e) => setRegForm({ ...regForm, requestedClockOut: e.target.value })} required />
             </Field>
           </div>
           <Field label="Reason" required>
-            <Textarea value={regForm.reason} onChange={(e) => setRegForm({ ...regForm, reason: e.target.value })} placeholder="Describe why this attendance entry needs correction..." />
+            <Textarea value={regForm.reason} onChange={(e) => setRegForm({ ...regForm, reason: e.target.value })} placeholder="Describe why this attendance entry needs correction..." required />
           </Field>
-        </div>
+        </form>
       </Modal>
+
+      <Modal
+        open={manualModal}
+        onClose={() => setManualModal(false)}
+        title="Manual Attendance Entry"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setManualModal(false)}>Cancel</Button>
+            <Button type="submit" form="manual-att-form">Save Attendance</Button>
+          </>
+        }
+      >
+        <form id="manual-att-form" onSubmit={submitManual} className="space-y-4">
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Employee" required>
+              <Select value={manualForm.employeeId} onChange={(e) => setManualForm({ ...manualForm, employeeId: e.target.value })} required>
+                <option value="">Select employee</option>
+                {employees.map((e) => <option key={e.id} value={e.id}>{e.firstName} {e.lastName} ({e.employeeCode})</option>)}
+              </Select>
+            </Field>
+            <Field label="Date" required>
+              <Input type="date" value={manualForm.date} onChange={(e) => setManualForm({ ...manualForm, date: e.target.value })} required />
+            </Field>
+            <Field label="Clock In">
+              <Input type="datetime-local" value={manualForm.clockIn} onChange={(e) => setManualForm({ ...manualForm, clockIn: e.target.value })} />
+            </Field>
+            <Field label="Clock Out">
+              <Input type="datetime-local" value={manualForm.clockOut} onChange={(e) => setManualForm({ ...manualForm, clockOut: e.target.value })} />
+            </Field>
+          </div>
+          <Field label="Override Status (optional)" hint="Leave auto to evaluate from policy & shift rules">
+            <Select value={manualForm.status} onChange={(e) => setManualForm({ ...manualForm, status: e.target.value })}>
+              <option value="">Auto-evaluate</option>
+              {['PRESENT', 'LATE', 'HALF_DAY', 'ABSENT', 'ON_LEAVE', 'WORK_FROM_HOME'].map((s) => (
+                <option key={s} value={s}>{humanize(s)}</option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="Notes">
+            <Textarea value={manualForm.notes} onChange={(e) => setManualForm({ ...manualForm, notes: e.target.value })} />
+          </Field>
+        </form>
+      </Modal>
+
+      <ReasonDialog
+        open={Boolean(reviewDialog)}
+        onClose={() => setReviewDialog(null)}
+        onSubmit={reviewReg}
+        title={reviewDialog ? `${humanize(reviewDialog.action)} Regularization` : ''}
+        subtitle={reviewDialog ? `${reviewDialog.reg.employee.firstName} ${reviewDialog.reg.employee.lastName} · ${formatDate(reviewDialog.reg.date)}` : ''}
+        confirmLabel={reviewDialog ? humanize(reviewDialog.action) : 'Confirm'}
+        variant={reviewDialog?.action === 'REJECT' ? 'danger' : 'primary'}
+        required={reviewDialog?.action === 'REJECT'}
+      />
     </div>
   );
 }

@@ -2,7 +2,7 @@ import { buildShiftWindow, isWeekendDay, isPublicHoliday, round2 } from './dates
 
 /**
  * Evaluate attendance metrics (late minutes, early exit, overtime, effective hours, status)
- * against the active CompanyPolicy, Shift definition, and PublicHoliday calendar.
+ * against the active CompanyPolicy (including IANA timezone), Shift definition, and PublicHoliday calendar.
  */
 export function evaluateAttendance({
   date,
@@ -20,6 +20,7 @@ export function evaluateAttendance({
         ? policy.weekendDays
         : [0, 6];
 
+  const timeZone = policy?.timezone || 'UTC';
   const isWeekend = isWeekendDay(date, effectiveWeekends);
   const isHoliday = isPublicHoliday(date, holidays);
   const breakMinutes = Number(shift?.breakMinutes ?? 60);
@@ -30,7 +31,7 @@ export function evaluateAttendance({
   const overtimeEnabled = policy?.overtimeEnabled ?? true;
   const overtimeMinMinutes = Number(policy?.overtimeMinMinutes ?? 30);
 
-  const { scheduledStart, scheduledEnd } = buildShiftWindow(date, shift);
+  const { scheduledStart, scheduledEnd } = buildShiftWindow(date, shift, timeZone);
 
   let lateMinutes = 0;
   let earlyExitMinutes = 0;
@@ -63,7 +64,6 @@ export function evaluateAttendance({
         if (extra >= overtimeMinMinutes) {
           overtimeMinutes = extra;
         }
-        // Working on a weekend or holiday counts entirely as overtime
         if (isWeekend || isHoliday) {
           overtimeMinutes = effectiveMinutes;
         }
@@ -151,7 +151,6 @@ export function computeLeaveBalance(quota, leaveType = null, policy = null) {
 
 /**
  * Validate whether a leave application of `requestedDays` fits within quota + overdraw policy.
- * Returns { allowed, paidDays, overdrawnDays, reason }.
  */
 export function evaluateLeaveApplication({ balance, requestedDays, leaveType, policy }) {
   if (requestedDays <= 0) {
@@ -163,7 +162,6 @@ export function evaluateLeaveApplication({ balance, requestedDays, leaveType, po
     };
   }
 
-  // Unpaid leave never consumes paid entitlement; record all days as unpaid/overdrawn tracking
   if (leaveType && !leaveType.isPaid) {
     const allowedMax = Number(leaveType.maxOverdrawDays || 30);
     if (balance.usedDays + balance.pendingDays + requestedDays > allowedMax && allowedMax > 0) {
@@ -217,9 +215,6 @@ export function evaluateLeaveApplication({ balance, requestedDays, leaveType, po
   };
 }
 
-/**
- * Valid leave status transition rules.
- */
 export const ALLOWED_LEAVE_TRANSITIONS = {
   PENDING: ['APPROVED', 'REJECTED', 'CANCELLED'],
   APPROVED: ['CANCELLED'],
@@ -233,41 +228,55 @@ export function canTransitionLeaveStatus(fromStatus, toStatus) {
 
 /**
  * Compute monthly payroll payslip breakdown integrating:
- * - Basic + percentage/fixed earning & deduction components
+ * - Basic + percentage/fixed earning & deduction components (prorated for mid-month joiners/exits!)
  * - Attendance overtime pay (using policy multiplier)
- * - Unpaid leave (LOP) deduction
+ * - Unpaid leave (LOP) + unexcused ABSENT / HALF_DAY deduction
  * - Overdrawn leave deduction
+ * - Optional asset damage/loss recovery fee
  */
 export function computePayslipBreakdown({
   baseSalary,
   components = [],
   workingDays,
   presentDays,
+  activeWorkingDays = null,
   paidLeaveDays = 0,
   unpaidLeaveDays = 0,
+  absentDays = 0,
   overdrawnLeaveDays = 0,
   overtimeMinutes = 0,
+  assetDamageFee = 0,
   workHoursPerDay = 8,
   overtimeRateMultiplier = 1.5,
 }) {
   const safeBase = Number(baseSalary || 0);
   const safeWorkingDays = Math.max(1, Number(workingDays || 22));
+  const effectiveActive = activeWorkingDays === null ? safeWorkingDays : Math.min(safeWorkingDays, Math.max(0, Number(activeWorkingDays)));
+  const prorationRatio = effectiveActive / safeWorkingDays;
+  const proratedBase = round2(safeBase * prorationRatio);
+
   const dailyRate = safeBase / safeWorkingDays;
   const hourlyRate = dailyRate / Math.max(1, Number(workHoursPerDay || 8));
 
   const earningsBreakdown = [
-    { name: 'Basic Salary', code: 'BASIC', amount: round2(safeBase) },
+    {
+      name: prorationRatio < 1 ? `Basic Salary (prorated ${effectiveActive}/${safeWorkingDays}d)` : 'Basic Salary',
+      code: 'BASIC',
+      amount: proratedBase,
+    },
   ];
   const deductionsBreakdown = [];
 
-  let grossEarnings = safeBase;
+  let grossEarnings = proratedBase;
   let totalDeductions = 0;
 
   for (const item of components) {
     const comp = item.component || item;
     const val = Number(item.value ?? comp.defaultValue ?? 0);
     const amount = round2(
-      comp.calculationType === 'PERCENT_OF_BASIC' ? (safeBase * val) / 100 : val
+      comp.calculationType === 'PERCENT_OF_BASIC'
+        ? (proratedBase * val) / 100
+        : val * prorationRatio
     );
 
     if (comp.type === 'EARNING') {
@@ -288,9 +297,14 @@ export function computePayslipBreakdown({
     grossEarnings += overtimePay;
   }
 
-  const lopDeduction = unpaidLeaveDays > 0 ? round2(unpaidLeaveDays * dailyRate) : 0;
+  const totalLopDays = round2(Number(unpaidLeaveDays || 0) + Number(absentDays || 0));
+  const lopDeduction = totalLopDays > 0 ? round2(totalLopDays * dailyRate) : 0;
   if (lopDeduction > 0) {
-    deductionsBreakdown.push({ name: 'Unpaid Leave (LOP)', code: 'LOP', amount: lopDeduction });
+    deductionsBreakdown.push({
+      name: absentDays > 0 ? `LOP (${unpaidLeaveDays}d unpaid + ${absentDays}d absent)` : 'Unpaid Leave (LOP)',
+      code: 'LOP',
+      amount: lopDeduction,
+    });
     totalDeductions += lopDeduction;
   }
 
@@ -305,6 +319,16 @@ export function computePayslipBreakdown({
     totalDeductions += overdrawnLeaveDeduction;
   }
 
+  const safeDamageFee = round2(Math.max(0, Number(assetDamageFee || 0)));
+  if (safeDamageFee > 0) {
+    deductionsBreakdown.push({
+      name: 'Asset Damage / Loss Recovery',
+      code: 'ASSET_FEE',
+      amount: safeDamageFee,
+    });
+    totalDeductions += safeDamageFee;
+  }
+
   grossEarnings = round2(grossEarnings);
   totalDeductions = round2(totalDeductions);
   const netPay = round2(Math.max(0, grossEarnings - totalDeductions));
@@ -313,10 +337,10 @@ export function computePayslipBreakdown({
     workingDays: round2(workingDays),
     presentDays: round2(presentDays),
     paidLeaveDays: round2(paidLeaveDays),
-    unpaidLeaveDays: round2(unpaidLeaveDays),
+    unpaidLeaveDays: round2(totalLopDays),
     overdrawnLeaveDays: round2(overdrawnLeaveDays),
     overtimeMinutes: Math.round(overtimeMinutes),
-    baseSalary: round2(safeBase),
+    baseSalary: proratedBase,
     earningsBreakdown,
     deductionsBreakdown,
     grossEarnings,

@@ -1,15 +1,16 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Check, DollarSign, FileText, Play } from 'lucide-react';
+import { Check, DollarSign, Download, FileText, Play, Plus, Trash2 } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
-import { formatCurrency, MONTHS, statusBadgeVariant } from '../lib/format.js';
+import { formatCurrency, getCurrentPeriod, MONTHS, statusBadgeVariant } from '../lib/format.js';
 import {
   Badge,
   Button,
   Card,
-  CardHeader,
+  ConfirmDialog,
   EmptyState,
   Field,
+  Input,
   LoadingState,
   Modal,
   PageHeader,
@@ -24,30 +25,76 @@ export function PayrollPage() {
   const canManage = hasPermission('payroll:manage');
   const toast = useToast();
   const currency = policy?.currency || 'USD';
+  const cur = getCurrentPeriod();
 
   const [tab, setTab] = useState(canReadAll ? 'runs' : 'payslips');
   const [runs, setRuns] = useState([]);
   const [payslips, setPayslips] = useState([]);
   const [salaries, setSalaries] = useState([]);
   const [components, setComponents] = useState([]);
+  const [employees, setEmployees] = useState([]);
   const [loading, setLoading] = useState(true);
 
   const [genOpen, setGenOpen] = useState(false);
-  const [genForm, setGenForm] = useState({ month: 12, year: 2026 });
+  const [compModal, setCompModal] = useState(false);
+  const [salModal, setSalModal] = useState(false);
+  const [runConfirm, setRunConfirm] = useState(null); // { r, action: 'approve'|'pay' }
+  const [genForm, setGenForm] = useState({ month: cur.month, year: cur.year });
+  const [compForm, setCompForm] = useState({ name: '', code: '', type: 'EARNING', calculationType: 'FIXED', defaultValue: 0 });
+  const [salForm, setSalForm] = useState({ employeeId: '', baseSalary: '', effectiveFrom: cur.isoDate, currency });
   const [selectedSlip, setSelectedSlip] = useState(null);
+  const [deleteRun, setDeleteRun] = useState(null);
+
+  const exportPayslipsCsv = () => {
+    const header = ['Payslip', 'Employee', 'Period', 'WorkingDays', 'PresentDays', 'Gross', 'LOP', 'Overdrawn', 'TotalDeductions', 'NetPay', 'Status'];
+    const rows = payslips.map((p) => [
+      p.payslipNumber,
+      `${p.employee.firstName} ${p.employee.lastName}`,
+      `${MONTHS[p.payrollRun.month - 1]} ${p.payrollRun.year}`,
+      p.workingDays,
+      p.presentDays,
+      p.grossEarnings,
+      p.lopDeduction,
+      p.overdrawnLeaveDeduction,
+      p.totalDeductions,
+      p.netPay,
+      p.status,
+    ]);
+    const csv = [header, ...rows].map((r) => r.map((v) => `"${String(v ?? '').replaceAll('"', '""')}"`).join(',')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `payslips-${cur.isoDate}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDeleteDraft = async () => {
+    if (!deleteRun) return;
+    try {
+      await api.del(`/payroll/runs/${deleteRun.id}`);
+      toast.success(`Deleted draft run ${deleteRun.runCode}`);
+      setDeleteRun(null);
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const reqs = [api.get(`/payroll/payslips${canReadAll ? '' : '?scope=me'}`)];
       if (canReadAll) {
-        reqs.push(api.get('/payroll/runs'), api.get('/payroll/salaries'), api.get('/payroll/components'));
+        reqs.push(api.get('/payroll/runs'), api.get('/payroll/salaries'), api.get('/payroll/components'), api.get('/org/employees'));
       }
-      const [psRes, rRes, sRes, cRes] = await Promise.all(reqs);
+      const [psRes, rRes, sRes, cRes, eRes] = await Promise.all(reqs);
       setPayslips(psRes.data || []);
       if (rRes) setRuns(rRes.data || []);
       if (sRes) setSalaries(sRes.data || []);
       if (cRes) setComponents(cRes.data || []);
+      if (eRes) setEmployees(eRes.data || []);
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -71,10 +118,41 @@ export function PayrollPage() {
     }
   };
 
-  const handleRunAction = async (id, action) => {
+  const handleRunAction = async () => {
+    if (!runConfirm) return;
     try {
-      await api.post(`/payroll/runs/${id}/${action}`, {});
-      toast.success(`Payroll run ${action === 'approve' ? 'approved' : 'marked as paid'}`);
+      await api.post(`/payroll/runs/${runConfirm.r.id}/${runConfirm.action}`, {});
+      toast.success(`Payroll run ${runConfirm.action === 'approve' ? 'approved' : 'marked as paid'}`);
+      setRunConfirm(null);
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+      setRunConfirm(null);
+    }
+  };
+
+  const handleCreateComponent = async (e) => {
+    e.preventDefault();
+    try {
+      await api.post('/payroll/components', { ...compForm, defaultValue: Number(compForm.defaultValue) });
+      toast.success('Salary component created');
+      setCompModal(false);
+      setCompForm({ name: '', code: '', type: 'EARNING', calculationType: 'FIXED', defaultValue: 0 });
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+    }
+  };
+
+  const handleAssignSalary = async (e) => {
+    e.preventDefault();
+    try {
+      await api.post('/payroll/salaries', {
+        ...salForm,
+        baseSalary: Number(salForm.baseSalary),
+      });
+      toast.success('Employee compensation updated');
+      setSalModal(false);
       await load();
     } catch (err) {
       toast.error(err.message);
@@ -87,11 +165,18 @@ export function PayrollPage() {
         title="Payroll & Payslips"
         subtitle="Automatically integrates attendance overtime, dynamic working days, unpaid LOP, and overdrawn leave deductions."
         actions={
-          canManage && (
-            <Button onClick={() => setGenOpen(true)}>
-              <Play className="h-4 w-4" /> Run Payroll
-            </Button>
-          )
+          <div className="flex gap-2">
+            {payslips.length > 0 && (
+              <Button variant="secondary" onClick={exportPayslipsCsv}>
+                <Download className="h-4 w-4" /> Export CSV
+              </Button>
+            )}
+            {canManage && (
+              <Button onClick={() => setGenOpen(true)}>
+                <Play className="h-4 w-4" /> Run Payroll
+              </Button>
+            )}
+          </div>
         }
       />
 
@@ -113,10 +198,11 @@ export function PayrollPage() {
           {runs.length === 0 ? (
             <EmptyState icon={DollarSign} title="No payroll runs yet" />
           ) : (
-            <table className="w-full text-left text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-500 uppercase">
-                <tr>
-                  <th className="px-5 py-3">Run / Period</th>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-500 uppercase">
+                  <tr>
+                    <th className="px-5 py-3">Run / Period</th>
                   <th className="px-4 py-3">Employees</th>
                   <th className="px-4 py-3">Gross</th>
                   <th className="px-4 py-3">Deductions</th>
@@ -139,12 +225,17 @@ export function PayrollPage() {
                     <td className="px-4 py-3.5"><Badge variant={statusBadgeVariant(r.status)}>{r.status}</Badge></td>
                     <td className="px-4 py-3.5 text-right">
                       {canManage && r.status === 'DRAFT' && (
-                        <Button size="xs" variant="subtle" onClick={() => handleRunAction(r.id, 'approve')}>
-                          <Check className="h-3.5 w-3.5" /> Approve
-                        </Button>
+                        <div className="inline-flex items-center gap-1.5">
+                          <Button size="xs" variant="subtle" onClick={() => setRunConfirm({ r, action: 'approve' })}>
+                            <Check className="h-3.5 w-3.5" /> Approve
+                          </Button>
+                          <Button size="xs" variant="ghost" aria-label="Delete draft run" onClick={() => setDeleteRun(r)}>
+                            <Trash2 className="h-3.5 w-3.5 text-rose-600" />
+                          </Button>
+                        </div>
                       )}
                       {canManage && r.status === 'APPROVED' && (
-                        <Button size="xs" onClick={() => handleRunAction(r.id, 'pay')}>
+                        <Button size="xs" onClick={() => setRunConfirm({ r, action: 'pay' })}>
                           Mark Paid
                         </Button>
                       )}
@@ -153,6 +244,7 @@ export function PayrollPage() {
                 ))}
               </tbody>
             </table>
+            </div>
           )}
         </Card>
       ) : tab === 'payslips' ? (
@@ -160,10 +252,11 @@ export function PayrollPage() {
           {payslips.length === 0 ? (
             <EmptyState icon={FileText} title="No payslips generated yet" />
           ) : (
-            <table className="w-full text-left text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-500 uppercase">
-                <tr>
-                  <th className="px-5 py-3">Payslip</th>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-500 uppercase">
+                  <tr>
+                    <th className="px-5 py-3">Payslip</th>
                   <th className="px-4 py-3">Employee</th>
                   <th className="px-4 py-3">Period</th>
                   <th className="px-4 py-3">Gross</th>
@@ -196,51 +289,161 @@ export function PayrollPage() {
                 ))}
               </tbody>
             </table>
+            </div>
           )}
         </Card>
       ) : tab === 'salaries' ? (
-        <Card className="overflow-hidden">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-500 uppercase">
-              <tr>
-                <th className="px-5 py-3">Employee</th>
-                <th className="px-4 py-3">Department</th>
-                <th className="px-4 py-3">Monthly Basic</th>
-                <th className="px-4 py-3">Components</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {salaries.map((s) => (
-                <tr key={s.id} className="hover:bg-slate-50/60">
-                  <td className="px-5 py-3 font-medium text-slate-900">
-                    {s.employee.firstName} {s.employee.lastName}
-                  </td>
-                  <td className="px-4 py-3 text-xs text-slate-600">{s.employee.department?.name || '—'}</td>
-                  <td className="px-4 py-3 font-semibold text-slate-900">{formatCurrency(s.baseSalary, s.currency)}</td>
-                  <td className="px-4 py-3 text-xs text-slate-500">{s.components.length} active components</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </Card>
+        <div className="space-y-4">
+          {canManage && (
+            <div className="flex justify-end">
+              <Button size="sm" onClick={() => setSalModal(true)}>
+                <Plus className="h-4 w-4" /> Assign / Update Salary
+              </Button>
+            </div>
+          )}
+          <Card className="overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-500 uppercase">
+                  <tr>
+                    <th className="px-5 py-3">Employee</th>
+                    <th className="px-4 py-3">Department</th>
+                    <th className="px-4 py-3">Monthly Basic</th>
+                    <th className="px-4 py-3">Components</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {salaries.map((s) => (
+                    <tr key={s.id} className="hover:bg-slate-50/60">
+                      <td className="px-5 py-3 font-medium text-slate-900">
+                        {s.employee.firstName} {s.employee.lastName}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-600">{s.employee.department?.name || '—'}</td>
+                      <td className="px-4 py-3 font-semibold text-slate-900">{formatCurrency(s.baseSalary, s.currency)}</td>
+                      <td className="px-4 py-3 text-xs text-slate-500">{s.components.length} active components</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {components.map((c) => (
-            <Card key={c.id} className="p-5 flex items-start justify-between">
-              <div>
-                <p className="text-sm font-semibold text-slate-900">{c.name}</p>
-                <p className="text-xs font-mono text-slate-500 mt-0.5">{c.code}</p>
-                <p className="text-xs text-slate-600 mt-2">
-                  {c.calculationType === 'PERCENT_OF_BASIC'
-                    ? `${c.defaultValue}% of Basic`
-                    : formatCurrency(c.defaultValue, currency)}
-                </p>
-              </div>
-              <Badge variant={c.type === 'EARNING' ? 'success' : 'danger'}>{c.type}</Badge>
-            </Card>
-          ))}
+        <div className="space-y-4">
+          {canManage && (
+            <div className="flex justify-end">
+              <Button size="sm" onClick={() => setCompModal(true)}>
+                <Plus className="h-4 w-4" /> New Component
+              </Button>
+            </div>
+          )}
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {components.map((c) => (
+              <Card key={c.id} className="p-5 flex items-start justify-between">
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">{c.name}</p>
+                  <p className="text-xs font-mono text-slate-500 mt-0.5">{c.code}</p>
+                  <p className="text-xs text-slate-600 mt-2">
+                    {c.calculationType === 'PERCENT_OF_BASIC'
+                      ? `${c.defaultValue}% of Basic`
+                      : formatCurrency(c.defaultValue, currency)}
+                  </p>
+                </div>
+                <Badge variant={c.type === 'EARNING' ? 'success' : 'danger'}>{c.type}</Badge>
+              </Card>
+            ))}
+          </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(runConfirm)}
+        onClose={() => setRunConfirm(null)}
+        onConfirm={handleRunAction}
+        title={runConfirm?.action === 'approve' ? 'Approve Payroll Run?' : 'Mark Payroll as Paid?'}
+        message={
+          runConfirm
+            ? runConfirm.action === 'approve'
+              ? `Finalize ${runConfirm.r.runCode} (${formatCurrency(runConfirm.r.totalNet, currency)}) for ${runConfirm.r.employeeCount} employee(s)? Draft runs cannot be deleted after approval.`
+              : `Mark ${runConfirm.r.runCode} as PAID and record any deducted asset damage fees as settled?`
+            : ''
+        }
+        confirmLabel={runConfirm?.action === 'approve' ? 'Approve Run' : 'Mark Paid'}
+        variant="primary"
+      />
+
+      <Modal
+        open={compModal}
+        onClose={() => setCompModal(false)}
+        title="New Salary Component"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setCompModal(false)}>Cancel</Button>
+            <Button type="submit" form="comp-form">Save Component</Button>
+          </>
+        }
+      >
+        <form id="comp-form" onSubmit={handleCreateComponent} className="grid grid-cols-2 gap-4">
+          <Field label="Name" required><Input value={compForm.name} onChange={(e) => setCompForm({ ...compForm, name: e.target.value })} required /></Field>
+          <Field label="Code" required><Input value={compForm.code} onChange={(e) => setCompForm({ ...compForm, code: e.target.value })} placeholder="BONUS" required /></Field>
+          <Field label="Type">
+            <Select value={compForm.type} onChange={(e) => setCompForm({ ...compForm, type: e.target.value })}>
+              <option value="EARNING">Earning</option>
+              <option value="DEDUCTION">Deduction</option>
+            </Select>
+          </Field>
+          <Field label="Calculation">
+            <Select value={compForm.calculationType} onChange={(e) => setCompForm({ ...compForm, calculationType: e.target.value })}>
+              <option value="FIXED">Fixed Amount</option>
+              <option value="PERCENT_OF_BASIC">% of Basic</option>
+            </Select>
+          </Field>
+          <div className="col-span-2">
+            <Field label={compForm.calculationType === 'PERCENT_OF_BASIC' ? 'Default Percentage (%)' : `Default Amount (${currency})`} required>
+              <Input type="number" step="0.01" min="0" value={compForm.defaultValue} onChange={(e) => setCompForm({ ...compForm, defaultValue: e.target.value })} required />
+            </Field>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        open={salModal}
+        onClose={() => setSalModal(false)}
+        title="Assign / Update Employee Salary"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setSalModal(false)}>Cancel</Button>
+            <Button type="submit" form="sal-form">Save Compensation</Button>
+          </>
+        }
+      >
+        <form id="sal-form" onSubmit={handleAssignSalary} className="space-y-4">
+          <Field label="Employee" required>
+            <Select value={salForm.employeeId} onChange={(e) => setSalForm({ ...salForm, employeeId: e.target.value })} required>
+              <option value="">Select employee</option>
+              {employees.map((e) => <option key={e.id} value={e.id}>{e.firstName} {e.lastName} ({e.employeeCode})</option>)}
+            </Select>
+          </Field>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label={`Monthly Basic (${currency})`} required>
+              <Input type="number" step="0.01" min="0" value={salForm.baseSalary} onChange={(e) => setSalForm({ ...salForm, baseSalary: e.target.value })} required />
+            </Field>
+            <Field label="Effective From" required>
+              <Input type="date" value={salForm.effectiveFrom} onChange={(e) => setSalForm({ ...salForm, effectiveFrom: e.target.value })} required />
+            </Field>
+          </div>
+        </form>
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(deleteRun)}
+        onClose={() => setDeleteRun(null)}
+        onConfirm={handleDeleteDraft}
+        title="Delete Draft Payroll Run?"
+        message={deleteRun ? `Remove draft run ${deleteRun.runCode} so you can regenerate after updating attendance or leaves?` : ''}
+        confirmLabel="Delete Draft"
+        variant="danger"
+      />
 
       {/* Generate Payroll Modal */}
       <Modal

@@ -1,19 +1,19 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, Ban, CalendarOff, Check, Plus, RefreshCw, X } from 'lucide-react';
+import { AlertTriangle, Ban, CalendarOff, Check, History, Pencil, Plus, RefreshCw, X } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
-import { formatDate, formatWeekendLabel, humanize, statusBadgeVariant } from '../lib/format.js';
+import { formatDate, formatDateTime, formatWeekendLabel, getCurrentPeriod, humanize, statusBadgeVariant } from '../lib/format.js';
 import {
   Badge,
   Button,
   Card,
-  CardHeader,
   EmptyState,
   Field,
   Input,
   LoadingState,
   Modal,
   PageHeader,
+  ReasonDialog,
   Select,
   Tabs,
   Textarea,
@@ -22,32 +22,36 @@ import {
 
 export function LeavesPage() {
   const { user, hasPermission } = useAuth();
-  const canReadAll = hasPermission('leaves:read_all');
+  const canReadAll = hasPermission('leaves:read_all') || hasPermission('leaves:read_team');
   const canApprove = hasPermission('leaves:approve');
   const canManageQuotas = hasPermission('leaves:manage_quotas');
   const toast = useToast();
+  const currentPeriod = getCurrentPeriod();
 
   const [tab, setTab] = useState('requests');
-  const [year, setYear] = useState(2026);
+  const [year, setYear] = useState(currentPeriod.year);
   const [balancesData, setBalancesData] = useState({ balances: [], policy: null });
   const [requests, setRequests] = useState([]);
   const [quotas, setQuotas] = useState([]);
   const [leaveTypes, setLeaveTypes] = useState([]);
   const [statusFilter, setStatusFilter] = useState('');
   const [loading, setLoading] = useState(true);
+  const [actionDialog, setActionDialog] = useState(null); // { lr, action: 'approve'|'reject'|'cancel' }
 
   const [applyOpen, setApplyOpen] = useState(false);
   const [preview, setPreview] = useState(null);
   const [applyForm, setApplyForm] = useState({
     leaveTypeId: '',
-    startDate: '2026-12-29',
-    endDate: '2026-12-30',
+    startDate: currentPeriod.isoDate,
+    endDate: currentPeriod.isoDate,
     isHalfDay: false,
     halfDaySession: 'FIRST_HALF',
     reason: '',
   });
 
   const [typeModal, setTypeModal] = useState(false);
+  const [editingType, setEditingType] = useState(null);
+  const [historyReq, setHistoryReq] = useState(null);
   const [typeForm, setTypeForm] = useState({
     name: '',
     code: '',
@@ -120,13 +124,15 @@ export function LeavesPage() {
     }
   };
 
-  const handleTransition = async (id, action) => {
+  const handleTransition = async (comment) => {
+    if (!actionDialog) return;
+    const { lr, action } = actionDialog;
     try {
       const body =
         action === 'cancel'
-          ? { cancelReason: 'Cancelled via Leaves portal' }
-          : { reviewComment: `${humanize(action)}d via Leaves portal` };
-      await api.post(`/leaves/requests/${id}/${action}`, body);
+          ? { cancelReason: comment || 'Cancelled by user' }
+          : { reviewComment: comment || `${humanize(action)}d` };
+      await api.post(`/leaves/requests/${lr.id}/${action}`, body);
       toast.success(`Leave request ${action === 'cancel' ? 'cancelled' : `${action}d`}`);
       await load();
     } catch (err) {
@@ -147,16 +153,24 @@ export function LeavesPage() {
     }
   };
 
-  const handleCreateType = async () => {
+  const handleSaveType = async (e) => {
+    e.preventDefault();
     try {
-      await api.post('/leaves/types', {
+      const payload = {
         ...typeForm,
         defaultAnnualQuota: Number(typeForm.defaultAnnualQuota),
         maxCarryForward: Number(typeForm.maxCarryForward),
         maxOverdrawDays: Number(typeForm.maxOverdrawDays),
-      });
-      toast.success('Leave type created');
+      };
+      if (editingType) {
+        await api.patch(`/leaves/types/${editingType.id}`, payload);
+        toast.success('Leave type updated');
+      } else {
+        await api.post('/leaves/types', payload);
+        toast.success('Leave type created');
+      }
       setTypeModal(false);
+      setEditingType(null);
       await load();
     } catch (err) {
       toast.error(err.message);
@@ -344,19 +358,22 @@ export function LeavesPage() {
                             <Badge variant={statusBadgeVariant(lr.status)}>{lr.status}</Badge>
                           </td>
                           <td className="px-4 py-3 text-right">
-                            <div className="inline-flex items-center gap-1.5">
-                              {canApprove && lr.status === 'PENDING' && (
+                            <div className="inline-flex items-center gap-1">
+                              <Button size="xs" variant="ghost" aria-label="View request history" onClick={() => setHistoryReq(lr)}>
+                                <History className="h-3.5 w-3.5 text-slate-500" />
+                              </Button>
+                              {canApprove && lr.status === 'PENDING' && lr.employeeId !== user?.employeeId && (
                                 <>
-                                  <Button size="xs" variant="subtle" onClick={() => handleTransition(lr.id, 'approve')}>
+                                  <Button size="xs" variant="subtle" onClick={() => setActionDialog({ lr, action: 'approve' })}>
                                     <Check className="h-3.5 w-3.5" /> Approve
                                   </Button>
-                                  <Button size="xs" variant="ghost" onClick={() => handleTransition(lr.id, 'reject')}>
+                                  <Button size="xs" variant="ghost" aria-label="Reject leave" onClick={() => setActionDialog({ lr, action: 'reject' })}>
                                     <X className="h-3.5 w-3.5 text-rose-600" />
                                   </Button>
                                 </>
                               )}
                               {(isOwner || canApprove) && (lr.status === 'PENDING' || lr.status === 'APPROVED') && (
-                                <Button size="xs" variant="ghost" onClick={() => handleTransition(lr.id, 'cancel')}>
+                                <Button size="xs" variant="ghost" onClick={() => setActionDialog({ lr, action: 'cancel' })}>
                                   <Ban className="h-3.5 w-3.5 text-slate-500" /> Cancel
                                 </Button>
                               )}
@@ -461,7 +478,32 @@ export function LeavesPage() {
                     <span className="h-3 w-3 rounded-full" style={{ backgroundColor: lt.color }} />
                     <h3 className="text-sm font-semibold text-slate-900">{lt.name}</h3>
                   </div>
-                  <Badge variant={lt.isPaid ? 'success' : 'neutral'}>{lt.isPaid ? 'Paid' : 'Unpaid'}</Badge>
+                  <div className="flex items-center gap-1.5">
+                    <Badge variant={lt.isPaid ? 'success' : 'neutral'}>{lt.isPaid ? 'Paid' : 'Unpaid'}</Badge>
+                    {canManageQuotas && (
+                      <button
+                        type="button"
+                        aria-label={`Edit ${lt.name}`}
+                        onClick={() => {
+                          setEditingType(lt);
+                          setTypeForm({
+                            name: lt.name,
+                            code: lt.code,
+                            isPaid: lt.isPaid,
+                            defaultAnnualQuota: lt.defaultAnnualQuota,
+                            maxCarryForward: lt.maxCarryForward,
+                            allowOverdraw: lt.allowOverdraw,
+                            maxOverdrawDays: lt.maxOverdrawDays,
+                            color: lt.color || '#0f766e',
+                          });
+                          setTypeModal(true);
+                        }}
+                        className="text-slate-400 hover:text-teal-700 cursor-pointer"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <p className="text-xs text-slate-500">{lt.description || '—'}</p>
                 <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 rounded-lg p-2.5 text-xs">
@@ -597,24 +639,65 @@ export function LeavesPage() {
         </div>
       </Modal>
 
-      {/* Create Leave Type Modal */}
+      <ReasonDialog
+        open={Boolean(actionDialog)}
+        onClose={() => setActionDialog(null)}
+        onSubmit={handleTransition}
+        title={actionDialog ? `${humanize(actionDialog.action)} Leave (${actionDialog.lr.requestNumber})` : ''}
+        subtitle={
+          actionDialog
+            ? `${actionDialog.lr.employee.firstName} ${actionDialog.lr.employee.lastName} · ${actionDialog.lr.totalDays}d ${actionDialog.lr.leaveType.name}`
+            : ''
+        }
+        confirmLabel={actionDialog ? humanize(actionDialog.action) : 'Confirm'}
+        variant={actionDialog?.action === 'reject' || actionDialog?.action === 'cancel' ? 'danger' : 'primary'}
+        required={actionDialog?.action === 'reject'}
+      />
+
+      {/* Leave Request Audit History Modal */}
+      <Modal
+        open={Boolean(historyReq)}
+        onClose={() => setHistoryReq(null)}
+        title={historyReq ? `History · ${historyReq.requestNumber}` : ''}
+        subtitle={historyReq ? `${historyReq.employee.firstName} ${historyReq.employee.lastName} · ${historyReq.leaveType.name}` : ''}
+        size="sm"
+      >
+        {historyReq?.logs?.length ? (
+          <div className="space-y-3">
+            {historyReq.logs.map((log) => (
+              <div key={log.id} className="border-l-2 border-teal-500 pl-3 py-1 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-900">{humanize(log.action)}</span>
+                  <span className="text-[11px] text-slate-400">{formatDateTime(log.createdAt)}</span>
+                </div>
+                <p className="text-slate-600 mt-0.5">{log.comment || '—'}</p>
+                {log.actor?.email && <p className="text-[10px] text-slate-400 mt-0.5">By {log.actor.email}</p>}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-xs text-slate-500 py-3">No workflow history entries recorded for this request.</p>
+        )}
+      </Modal>
+
+      {/* Create / Edit Leave Type Modal */}
       <Modal
         open={typeModal}
-        onClose={() => setTypeModal(false)}
-        title="Create Leave Type"
+        onClose={() => { setTypeModal(false); setEditingType(null); }}
+        title={editingType ? `Edit Leave Type · ${editingType.name}` : 'Create Leave Type'}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setTypeModal(false)}>Cancel</Button>
-            <Button onClick={handleCreateType}>Create Type</Button>
+            <Button variant="secondary" onClick={() => { setTypeModal(false); setEditingType(null); }}>Cancel</Button>
+            <Button type="submit" form="leave-type-form">{editingType ? 'Save Changes' : 'Create Type'}</Button>
           </>
         }
       >
-        <div className="grid grid-cols-2 gap-4">
+        <form id="leave-type-form" onSubmit={handleSaveType} className="grid grid-cols-2 gap-4">
           <Field label="Name" required>
-            <Input value={typeForm.name} onChange={(e) => setTypeForm({ ...typeForm, name: e.target.value })} />
+            <Input value={typeForm.name} onChange={(e) => setTypeForm({ ...typeForm, name: e.target.value })} required />
           </Field>
           <Field label="Code" required>
-            <Input value={typeForm.code} onChange={(e) => setTypeForm({ ...typeForm, code: e.target.value })} />
+            <Input value={typeForm.code} onChange={(e) => setTypeForm({ ...typeForm, code: e.target.value })} required />
           </Field>
           <Field label="Annual Quota (days)">
             <Input type="number" step="0.5" value={typeForm.defaultAnnualQuota} onChange={(e) => setTypeForm({ ...typeForm, defaultAnnualQuota: e.target.value })} />
@@ -636,7 +719,7 @@ export function LeavesPage() {
             <input type="checkbox" checked={typeForm.allowOverdraw} onChange={(e) => setTypeForm({ ...typeForm, allowOverdraw: e.target.checked })} />
             Allow overdrawn leaves
           </label>
-        </div>
+        </form>
       </Modal>
     </div>
   );

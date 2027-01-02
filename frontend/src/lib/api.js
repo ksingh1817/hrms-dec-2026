@@ -1,5 +1,5 @@
-const ACCESS_KEY = import.meta.env.VITE_ACCESS_KEY || ''
-const REFRESH_KEY = import.meta.env.VITE_REFRESH_KEY || ''
+const ACCESS_KEY = 'hrms_access_token';
+const REFRESH_KEY = 'hrms_refresh_token';
 const API_BASE = `${(import.meta.env.VITE_API_URL || '').replace(/\/$/, '')}/api`;
 
 export function getAccessToken() {

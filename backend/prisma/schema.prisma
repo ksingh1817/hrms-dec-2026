@@ -174,17 +174,44 @@ enum PayslipStatus {
   PAID
 }
 
+enum AssetCondition {
+  NEW
+  GOOD
+  FAIR
+  DAMAGED
+  LOST
+  RETIRED
+}
+
+enum AssetStatus {
+  AVAILABLE
+  ALLOCATED
+  UNDER_MAINTENANCE
+  RETURN_PENDING
+  LOST
+  RETIRED
+}
+
+enum AllocationStatus {
+  ALLOCATED
+  ACKNOWLEDGED
+  SUBMISSION_PENDING
+  SUBMITTED
+  LOST_REPORTED
+}
+
 // ---------------------------------------------------------------------------
 // Authentication & RBAC
 // ---------------------------------------------------------------------------
 
 model User {
-  id           String    @id @default(uuid())
-  email        String    @unique
-  passwordHash String
-  isActive     Boolean   @default(true)
-  lastLoginAt  DateTime?
-  employeeId   String?   @unique
+  id                String    @id @default(uuid())
+  email             String    @unique
+  passwordHash      String
+  passwordChangedAt DateTime?
+  isActive          Boolean   @default(true)
+  lastLoginAt       DateTime?
+  employeeId        String?   @unique
   employee     Employee? @relation(fields: [employeeId], references: [id], onDelete: SetNull)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
@@ -364,6 +391,9 @@ model Employee {
   payslips                 Payslip[]
   processedPayrollRuns     PayrollRun[]               @relation("PayrollProcessor")
   approvedPayrollRuns      PayrollRun[]               @relation("PayrollApprover")
+  assetAllocations         AssetAllocation[]          @relation("AssetEmployee")
+  createdAllocations       AssetAllocation[]          @relation("AssetAllocator")
+  receivedAllocations      AssetAllocation[]          @relation("AssetReceiver")
 
   @@index([departmentId])
   @@index([managerId])
@@ -1007,6 +1037,86 @@ model Payslip {
   @@unique([payrollRunId, employeeId])
   @@index([employeeId])
   @@map("payslips")
+}
+
+// ---------------------------------------------------------------------------
+// Asset Management (Allocation & Submission)
+// ---------------------------------------------------------------------------
+
+model AssetCategory {
+  id                 String   @id @default(uuid())
+  name               String   @unique
+  code               String   @unique
+  description        String?
+  requiresSerial     Boolean  @default(true)
+  depreciationMonths Int?
+  isActive           Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  assets Asset[]
+
+  @@map("asset_categories")
+}
+
+model Asset {
+  id             String         @id @default(uuid())
+  assetTag       String         @unique
+  name           String
+  brand          String?
+  model          String?
+  serialNumber   String?        @unique
+  categoryId     String
+  purchaseDate   DateTime?      @db.Date
+  purchaseCost   Float          @default(0)
+  currency       String         @default("USD")
+  warrantyExpiry DateTime?      @db.Date
+  condition      AssetCondition @default(NEW)
+  status         AssetStatus    @default(AVAILABLE)
+  location       String?        @default("HQ IT Store")
+  notes          String?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  category    AssetCategory     @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  allocations AssetAllocation[]
+
+  @@index([status])
+  @@index([categoryId])
+  @@map("assets")
+}
+
+model AssetAllocation {
+  id                      String           @id @default(uuid())
+  assetId                 String
+  employeeId              String
+  allocatedById           String?
+  allocatedAt             DateTime         @default(now())
+  expectedReturnDate      DateTime?        @db.Date
+  allocationCondition     AssetCondition   @default(GOOD)
+  allocationNotes         String?
+  accessories             String?
+  acknowledgedAt          DateTime?
+  submissionRequestedAt   DateTime?
+  submissionNote          String?
+  submittedAt             DateTime?
+  receivedById            String?
+  returnCondition         AssetCondition?
+  returnNotes             String?
+  status                  AllocationStatus @default(ALLOCATED)
+  damageFee               Float            @default(0)
+  payrollDeductionApplied Boolean          @default(false)
+  createdAt               DateTime         @default(now())
+  updatedAt               DateTime         @updatedAt
+
+  asset       Asset     @relation(fields: [assetId], references: [id], onDelete: Restrict)
+  employee    Employee  @relation("AssetEmployee", fields: [employeeId], references: [id], onDelete: Cascade)
+  allocatedBy Employee? @relation("AssetAllocator", fields: [allocatedById], references: [id], onDelete: SetNull)
+  receivedBy  Employee? @relation("AssetReceiver", fields: [receivedById], references: [id], onDelete: SetNull)
+
+  @@index([assetId, status])
+  @@index([employeeId, status])
+  @@map("asset_allocations")
 }
 
 // ---------------------------------------------------------------------------

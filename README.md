@@ -115,16 +115,5 @@ All seeded accounts share the password: **`Password@123`**
 
 ## API Route Groups
 
-- `POST /api/auth/login`, `/refresh`, `/logout`, `/logout-all`, `/change-password`, `GET /me`
-- `GET/POST/PATCH/DELETE /api/rbac/roles`, `PUT /roles/:id/permissions`, `GET /permissions`, `GET /users`, `PUT /users/:id/roles`
-- `GET/POST/PATCH /api/org/departments`, `/designations`, `/employees`
-- `GET/POST/PATCH /api/policies`, `GET /active`, `GET/POST/PATCH/DELETE /holidays`
-- `GET/POST/PATCH/DELETE /api/shifts`, `/assignments`, `GET /resolve`
-- `GET /api/attendance/today`, `POST /clock-in`, `/clock-out`, `GET /records`, `POST /manual`, `GET/POST /regularizations`, `POST /regularizations/:id/review`
-- `GET/POST/PATCH /api/leaves/types`, `GET /balances`, `GET /quotas`, `POST /quotas/initialize-year`, `PATCH /quotas/:id`, `POST /preview`, `GET/POST /requests`, `POST /requests/:id/approve|reject|cancel`
-- `GET/POST/PATCH /api/recruitment/jobs`, `/candidates`, `POST /interviews`, `POST /candidates/:id/offer`, `POST /candidates/:id/hire`
-- `GET/POST/DELETE /api/onboarding/templates`, `GET/POST /plans`, `PATCH /tasks/:taskId`, `POST /plans/:id/complete`
-- `GET/POST/PATCH /api/offboarding/cases`, `GET /settlement-preview/:employeeId`, `PATCH /tasks/:taskId`, `POST /cases/:id/complete`
-- `GET/POST /api/payroll/components`, `/salaries`, `GET /runs`, `GET /runs/:id`, `POST /runs/generate`, `POST /runs/:id/approve|pay`, `GET /payslips`
-- `GET /api/dashboard/summary`
-- `GET /api/audit`
+
+- `/api/docs`

@@ -1,14 +1,15 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Circle, Plus, UserCheck } from 'lucide-react';
+import { CheckCircle2, Circle, Plus, Trash2, UserCheck } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
-import { formatDate, humanize, statusBadgeVariant } from '../lib/format.js';
+import { formatDate, getCurrentPeriod, humanize, statusBadgeVariant } from '../lib/format.js';
 import {
   Avatar,
   Badge,
   Button,
   Card,
   CardHeader,
+  ConfirmDialog,
   EmptyState,
   Field,
   Input,
@@ -17,6 +18,7 @@ import {
   PageHeader,
   Select,
   Tabs,
+  Textarea,
   useToast,
 } from '../components/ui.jsx';
 
@@ -24,6 +26,7 @@ export function OnboardingPage() {
   const { hasPermission } = useAuth();
   const canManage = hasPermission('onboarding:manage');
   const toast = useToast();
+  const cur = getCurrentPeriod();
 
   const [tab, setTab] = useState('plans');
   const [plans, setPlans] = useState([]);
@@ -31,14 +34,27 @@ export function OnboardingPage() {
   const [employees, setEmployees] = useState([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
-  const [form, setForm] = useState({ employeeId: '', templateId: '', startDate: '2027-01-04', buddyId: '' });
+  const [templateModal, setTemplateModal] = useState(false);
+  const [confirmComplete, setConfirmComplete] = useState(null);
+  const [deleteTemplate, setDeleteTemplate] = useState(null);
+
+  const [form, setForm] = useState({ employeeId: '', templateId: '', startDate: cur.isoDate, buddyId: '' });
+  const [tplForm, setTplForm] = useState({
+    name: '',
+    type: 'ONBOARDING',
+    description: '',
+    items: [
+      { title: 'Collect signed documents & ID verification', category: 'HR', ownerRole: 'hr', dueOffsetDays: 0, isMandatory: true },
+      { title: 'Provision laptop & corporate email', category: 'IT', ownerRole: 'it', dueOffsetDays: 0, isMandatory: true },
+    ],
+  });
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const [pRes, tRes, eRes] = await Promise.all([
         api.get('/onboarding/plans'),
-        api.get('/onboarding/templates?type=ONBOARDING'),
+        api.get('/onboarding/templates'),
         api.get('/org/employees'),
       ]);
       setPlans(pRes.data || []);
@@ -64,17 +80,21 @@ export function OnboardingPage() {
     }
   };
 
-  const completePlan = async (plan) => {
+  const completePlan = async () => {
+    if (!confirmComplete) return;
     try {
-      await api.post(`/onboarding/plans/${plan.id}/complete`, {});
-      toast.success(`${plan.employee.firstName} ${plan.employee.lastName} is now ACTIVE!`);
+      await api.post(`/onboarding/plans/${confirmComplete.id}/complete`, {});
+      toast.success(`${confirmComplete.employee.firstName} ${confirmComplete.employee.lastName} is now ACTIVE!`);
+      setConfirmComplete(null);
       await load();
     } catch (err) {
       toast.error(err.message);
+      setConfirmComplete(null);
     }
   };
 
-  const handleStartPlan = async () => {
+  const handleStartPlan = async (e) => {
+    e.preventDefault();
     try {
       await api.post('/onboarding/plans', {
         employeeId: form.employeeId,
@@ -90,6 +110,45 @@ export function OnboardingPage() {
     }
   };
 
+  const handleCreateTemplate = async (e) => {
+    e.preventDefault();
+    try {
+      await api.post('/onboarding/templates', {
+        ...tplForm,
+        items: tplForm.items.map((it, idx) => ({
+          ...it,
+          dueOffsetDays: Number(it.dueOffsetDays || 0),
+          sortOrder: idx + 1,
+        })),
+      });
+      toast.success('Checklist template created');
+      setTemplateModal(false);
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+    }
+  };
+
+  const handleDeleteTemplate = async () => {
+    if (!deleteTemplate) return;
+    try {
+      await api.del(`/onboarding/templates/${deleteTemplate.id}`);
+      toast.success('Template deleted');
+      setDeleteTemplate(null);
+      await load();
+    } catch (err) {
+      toast.error(err.message);
+      setDeleteTemplate(null);
+    }
+  };
+
+  const addTplItem = () => {
+    setTplForm((p) => ({
+      ...p,
+      items: [...p.items, { title: '', category: 'HR', ownerRole: 'hr', dueOffsetDays: 0, isMandatory: true }],
+    }));
+  };
+
   return (
     <div className="space-y-5">
       <PageHeader
@@ -97,9 +156,14 @@ export function OnboardingPage() {
         subtitle="Coordinate IT, HR, Finance, and Manager tasks and activate new hires upon completion."
         actions={
           canManage && (
-            <Button onClick={() => setModalOpen(true)}>
-              <Plus className="h-4 w-4" /> Start Onboarding
-            </Button>
+            <div className="flex gap-2">
+              <Button variant="secondary" onClick={() => setTemplateModal(true)}>
+                <Plus className="h-4 w-4" /> New Template
+              </Button>
+              <Button onClick={() => setModalOpen(true)}>
+                <Plus className="h-4 w-4" /> Start Onboarding
+              </Button>
+            </div>
           )
         }
       />
@@ -124,7 +188,7 @@ export function OnboardingPage() {
               <Card key={plan.id}>
                 <CardHeader
                   title={
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
                       <Avatar name={`${plan.employee.firstName} ${plan.employee.lastName}`} size="sm" />
                       <span>{plan.employee.firstName} {plan.employee.lastName}</span>
                       <Badge variant={statusBadgeVariant(plan.status)}>{humanize(plan.status)}</Badge>
@@ -133,7 +197,7 @@ export function OnboardingPage() {
                   subtitle={`${plan.employee.designation?.title || 'New Hire'} · Start ${formatDate(plan.startDate)} · Target ${formatDate(plan.targetCompletionDate)}`}
                   action={
                     canManage && plan.status !== 'COMPLETED' && (
-                      <Button size="sm" onClick={() => completePlan(plan)}>
+                      <Button size="sm" onClick={() => setConfirmComplete(plan)}>
                         <UserCheck className="h-4 w-4" /> Complete & Activate
                       </Button>
                     )
@@ -177,8 +241,13 @@ export function OnboardingPage() {
                             <p className={`text-xs font-medium ${done ? 'line-through text-slate-500' : 'text-slate-900'}`}>
                               {task.title}
                             </p>
-                            <div className="flex items-center gap-2 mt-1">
+                            <div className="flex flex-wrap items-center gap-2 mt-1">
                               <Badge variant="neutral">{task.category}</Badge>
+                              {task.assignedTo && (
+                                <span className="text-[10px] text-slate-500">
+                                  Owner: {task.assignedTo.firstName}
+                                </span>
+                              )}
                               {task.dueDate && <span className="text-[10px] text-slate-400">Due {formatDate(task.dueDate)}</span>}
                             </div>
                           </div>
@@ -195,14 +264,29 @@ export function OnboardingPage() {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
           {templates.map((tpl) => (
             <Card key={tpl.id} className="p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-slate-900">{tpl.name}</h3>
-                {tpl.isDefault && <Badge variant="brand">Default</Badge>}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-semibold text-slate-900">{tpl.name}</h3>
+                  <Badge variant={tpl.type === 'ONBOARDING' ? 'info' : 'warning'}>{tpl.type}</Badge>
+                </div>
+                <div className="flex items-center gap-2">
+                  {tpl.isDefault && <Badge variant="brand">Default</Badge>}
+                  {canManage && !tpl.isDefault && (
+                    <button
+                      type="button"
+                      aria-label={`Delete ${tpl.name}`}
+                      onClick={() => setDeleteTemplate(tpl)}
+                      className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
               <p className="text-xs text-slate-500">{tpl.description}</p>
               <ul className="space-y-1.5 pt-2 border-t border-slate-100">
                 {tpl.items.map((item) => (
-                  <li key={item.id} className="text-xs text-slate-700 flex items-center justify-between">
+                  <li key={item.id} className="text-xs text-slate-700 flex items-center justify-between gap-2">
                     <span>• {item.title}</span>
                     <Badge variant="neutral">{item.category}</Badge>
                   </li>
@@ -213,6 +297,7 @@ export function OnboardingPage() {
         </div>
       )}
 
+      {/* Start Onboarding Modal */}
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
@@ -220,13 +305,13 @@ export function OnboardingPage() {
         footer={
           <>
             <Button variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>
-            <Button onClick={handleStartPlan}>Create Plan</Button>
+            <Button type="submit" form="start-onb-form">Create Plan</Button>
           </>
         }
       >
-        <div className="space-y-4">
+        <form id="start-onb-form" onSubmit={handleStartPlan} className="space-y-4">
           <Field label="Employee" required>
-            <Select value={form.employeeId} onChange={(e) => setForm({ ...form, employeeId: e.target.value })}>
+            <Select value={form.employeeId} onChange={(e) => setForm({ ...form, employeeId: e.target.value })} required>
               <option value="">Select employee</option>
               {employees.filter((e) => !plans.some((p) => p.employeeId === e.id)).map((e) => (
                 <option key={e.id} value={e.id}>{e.firstName} {e.lastName} ({e.status})</option>
@@ -236,11 +321,11 @@ export function OnboardingPage() {
           <Field label="Template">
             <Select value={form.templateId} onChange={(e) => setForm({ ...form, templateId: e.target.value })}>
               <option value="">Default template</option>
-              {templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+              {templates.filter((t) => t.type === 'ONBOARDING').map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
             </Select>
           </Field>
           <Field label="Start Date" required>
-            <Input type="date" value={form.startDate} onChange={(e) => setForm({ ...form, startDate: e.target.value })} />
+            <Input type="date" value={form.startDate} onChange={(e) => setForm({ ...form, startDate: e.target.value })} required />
           </Field>
           <Field label="Onboarding Buddy">
             <Select value={form.buddyId} onChange={(e) => setForm({ ...form, buddyId: e.target.value })}>
@@ -248,8 +333,116 @@ export function OnboardingPage() {
               {employees.map((e) => <option key={e.id} value={e.id}>{e.firstName} {e.lastName}</option>)}
             </Select>
           </Field>
-        </div>
+        </form>
       </Modal>
+
+      {/* Template Builder Modal */}
+      <Modal
+        open={templateModal}
+        onClose={() => setTemplateModal(false)}
+        title="Create Checklist Template"
+        size="lg"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setTemplateModal(false)}>Cancel</Button>
+            <Button type="submit" form="tpl-form">Save Template</Button>
+          </>
+        }
+      >
+        <form id="tpl-form" onSubmit={handleCreateTemplate} className="space-y-4">
+          <div className="grid grid-cols-2 gap-4">
+            <Field label="Template Name" required>
+              <Input value={tplForm.name} onChange={(e) => setTplForm({ ...tplForm, name: e.target.value })} required />
+            </Field>
+            <Field label="Type">
+              <Select value={tplForm.type} onChange={(e) => setTplForm({ ...tplForm, type: e.target.value })}>
+                <option value="ONBOARDING">Onboarding</option>
+                <option value="OFFBOARDING">Offboarding</option>
+              </Select>
+            </Field>
+          </div>
+          <Field label="Description">
+            <Textarea rows={2} value={tplForm.description} onChange={(e) => setTplForm({ ...tplForm, description: e.target.value })} />
+          </Field>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <p className="text-xs font-semibold text-slate-700 uppercase">Checklist Tasks</p>
+              <Button size="xs" variant="subtle" onClick={addTplItem}>
+                <Plus className="h-3.5 w-3.5" /> Add Task
+              </Button>
+            </div>
+            {tplForm.items.map((item, idx) => (
+              <div key={idx} className="grid grid-cols-12 gap-2 items-center bg-slate-50 p-2.5 rounded-lg">
+                <Input
+                  className="col-span-6"
+                  placeholder="Task title"
+                  value={item.title}
+                  onChange={(e) => {
+                    const items = [...tplForm.items];
+                    items[idx] = { ...items[idx], title: e.target.value };
+                    setTplForm({ ...tplForm, items });
+                  }}
+                  required
+                />
+                <Select
+                  className="col-span-3"
+                  value={item.category}
+                  onChange={(e) => {
+                    const items = [...tplForm.items];
+                    items[idx] = { ...items[idx], category: e.target.value };
+                    setTplForm({ ...tplForm, items });
+                  }}
+                >
+                  {['HR', 'IT', 'FINANCE', 'MANAGER', 'EMPLOYEE', 'ADMIN'].map((c) => <option key={c} value={c}>{c}</option>)}
+                </Select>
+                <Input
+                  type="number"
+                  className="col-span-2"
+                  placeholder="Day offset"
+                  value={item.dueOffsetDays}
+                  onChange={(e) => {
+                    const items = [...tplForm.items];
+                    items[idx] = { ...items[idx], dueOffsetDays: e.target.value };
+                    setTplForm({ ...tplForm, items });
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={tplForm.items.length === 1}
+                  aria-label="Remove task row"
+                  onClick={() => setTplForm({ ...tplForm, items: tplForm.items.filter((_, i) => i !== idx) })}
+                  className="col-span-1 text-slate-400 hover:text-rose-600 disabled:opacity-30 cursor-pointer flex justify-center"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </form>
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(confirmComplete)}
+        onClose={() => setConfirmComplete(null)}
+        onConfirm={completePlan}
+        title="Complete Onboarding & Activate?"
+        message={
+          confirmComplete
+            ? `Mark onboarding complete for ${confirmComplete.employee.firstName} ${confirmComplete.employee.lastName} and promote them to ACTIVE status?`
+            : ''
+        }
+        confirmLabel="Complete & Activate"
+        variant="primary"
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteTemplate)}
+        onClose={() => setDeleteTemplate(null)}
+        onConfirm={handleDeleteTemplate}
+        title="Delete Template?"
+        message={deleteTemplate ? `Delete template "${deleteTemplate.name}"? Existing plans created from it will not be affected.` : ''}
+        confirmLabel="Delete"
+      />
     </div>
   );
 }

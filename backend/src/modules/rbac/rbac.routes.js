@@ -4,7 +4,7 @@ import { prisma } from '../../config/prisma.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/AppError.js';
 import { recordAuditLog } from '../../utils/audit.js';
-import { authenticate } from '../../middleware/auth.js';
+import { authenticate, invalidateAuthCache } from '../../middleware/auth.js';
 import { requirePermission } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
 
@@ -126,14 +126,21 @@ router.patch(
   asyncHandler(async (req, res) => {
     const existing = await prisma.role.findUnique({ where: { id: req.params.id } });
     if (!existing) throw AppError.notFound('Role not found');
+    if (existing.slug === 'super-admin' && !req.user.isSuperAdmin) {
+      throw AppError.forbidden('Only a Super Admin can modify the Super Admin role');
+    }
+    if (existing.isSystem && req.body.name && req.body.name !== existing.name) {
+      throw AppError.badRequest('System role names cannot be changed');
+    }
 
     const role = await prisma.role.update({
       where: { id: req.params.id },
       data: {
-        ...(req.body.name ? { name: req.body.name } : {}),
+        ...(!existing.isSystem && req.body.name ? { name: req.body.name } : {}),
         ...(req.body.description !== undefined ? { description: req.body.description } : {}),
       },
     });
+    invalidateAuthCache();
 
     await recordAuditLog({
       req,
@@ -154,6 +161,9 @@ router.put(
   asyncHandler(async (req, res) => {
     const role = await prisma.role.findUnique({ where: { id: req.params.id } });
     if (!role) throw AppError.notFound('Role not found');
+    if (role.slug === 'super-admin') {
+      throw AppError.forbidden('Super Admin permissions are immutable and always include all permissions');
+    }
 
     const { permissionIds } = req.body;
 
@@ -168,6 +178,7 @@ router.put(
           ]
         : []),
     ]);
+    invalidateAuthCache();
 
     await recordAuditLog({
       req,
@@ -251,10 +262,21 @@ router.put(
   requirePermission('roles:manage'),
   validate({ body: assignUserRolesSchema }),
   asyncHandler(async (req, res) => {
-    const user = await prisma.user.findUnique({ where: { id: req.params.id } });
+    const user = await prisma.user.findUnique({
+      where: { id: req.params.id },
+      include: { roles: { include: { role: true } } },
+    });
     if (!user) throw AppError.notFound('User not found');
 
     const { roleIds } = req.body;
+    const requestedRoles = await prisma.role.findMany({ where: { id: { in: roleIds } } });
+    const assigningSuperAdmin = requestedRoles.some((r) => r.slug === 'super-admin');
+    const targetIsSuperAdmin = user.roles.some((ur) => ur.role.slug === 'super-admin');
+
+    if ((assigningSuperAdmin || targetIsSuperAdmin) && !req.user.isSuperAdmin) {
+      throw AppError.forbidden('Only a Super Admin can grant or revoke the Super Admin role');
+    }
+
     await prisma.$transaction([
       prisma.userRole.deleteMany({ where: { userId: user.id } }),
       prisma.userRole.createMany({
@@ -262,6 +284,7 @@ router.put(
         skipDuplicates: true,
       }),
     ]);
+    invalidateAuthCache(user.id);
 
     await recordAuditLog({
       req,
@@ -295,6 +318,7 @@ router.patch(
         data: { revokedAt: new Date() },
       });
     }
+    invalidateAuthCache(user.id);
     await recordAuditLog({
       req,
       action: user.isActive ? 'USER_ACTIVATED' : 'USER_DEACTIVATED',

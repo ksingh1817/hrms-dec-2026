@@ -1191,6 +1191,173 @@ async function main() {
     });
   }
 
+  // 12. Asset Management (Categories, Inventory & Allocations)
+  const assetCatDefs = [
+    { name: 'Laptop', code: 'LAPTOP', description: 'Work laptops and notebooks', requiresSerial: true, depreciationMonths: 36 },
+    { name: 'Monitor', code: 'MONITOR', description: 'External displays and docks', requiresSerial: true, depreciationMonths: 48 },
+    { name: 'Mobile / SIM', code: 'MOBILE', description: 'Company smartphones and SIM cards', requiresSerial: true, depreciationMonths: 24 },
+    { name: 'Access Badge', code: 'BADGE', description: 'Office keycards and security fobs', requiresSerial: false, depreciationMonths: null },
+    { name: 'Peripherals', code: 'PERIPH', description: 'Headsets, keyboards, mice, and security keys', requiresSerial: false, depreciationMonths: 24 },
+  ];
+  const catByCode = new Map();
+  for (const cat of assetCatDefs) {
+    const rec = await prisma.assetCategory.upsert({
+      where: { code: cat.code },
+      update: { ...cat },
+      create: cat,
+    });
+    catByCode.set(cat.code, rec);
+  }
+
+  const existingAssets = await prisma.asset.count();
+  if (existingAssets === 0) {
+    const adminEmp = empByEmail.get('admin@acme.com');
+    const aaravEmp = empByEmail.get('employee@acme.com');
+    const sofiaEmp = empByEmail.get('sofia.chen@acme.com');
+    const owenEmp = empByEmail.get('owen.wright@acme.com');
+
+    const lap1 = await prisma.asset.create({
+      data: {
+        assetTag: 'AST-LAP-001',
+        name: 'MacBook Pro 14" M4',
+        brand: 'Apple',
+        model: 'MBP-14-M4-24GB',
+        serialNumber: 'C02XYZ001M4',
+        categoryId: catByCode.get('LAPTOP').id,
+        purchaseDate: utcDate(2025, 3, 15),
+        purchaseCost: 2199,
+        condition: 'GOOD',
+        status: 'ALLOCATED',
+      },
+    });
+    const lap2 = await prisma.asset.create({
+      data: {
+        assetTag: 'AST-LAP-002',
+        name: 'ThinkPad X1 Carbon Gen 12',
+        brand: 'Lenovo',
+        model: '21KC-004US',
+        serialNumber: 'PF4X1GEN1202',
+        categoryId: catByCode.get('LAPTOP').id,
+        purchaseDate: utcDate(2024, 1, 10),
+        purchaseCost: 1650,
+        condition: 'GOOD',
+        status: 'RETURN_PENDING',
+      },
+    });
+    const mon1 = await prisma.asset.create({
+      data: {
+        assetTag: 'AST-MON-001',
+        name: 'Dell UltraSharp 27" 4K',
+        brand: 'Dell',
+        model: 'U2723QE',
+        serialNumber: 'DL27U4K0001',
+        categoryId: catByCode.get('MONITOR').id,
+        purchaseDate: utcDate(2025, 6, 1),
+        purchaseCost: 620,
+        condition: 'NEW',
+        status: 'ALLOCATED',
+      },
+    });
+    const badge1 = await prisma.asset.create({
+      data: {
+        assetTag: 'AST-BDG-010',
+        name: 'HQ Access Card #1010',
+        brand: 'HID',
+        model: 'iClass SE',
+        categoryId: catByCode.get('BADGE').id,
+        purchaseDate: utcDate(2023, 11, 6),
+        purchaseCost: 25,
+        condition: 'GOOD',
+        status: 'ALLOCATED',
+      },
+    });
+    await prisma.asset.createMany({
+      data: [
+        {
+          assetTag: 'AST-LAP-003',
+          name: 'MacBook Air 15" M3',
+          brand: 'Apple',
+          model: 'MBA-15-M3-16GB',
+          serialNumber: 'C02MBA003M3',
+          categoryId: catByCode.get('LAPTOP').id,
+          purchaseDate: utcDate(2026, 9, 10),
+          purchaseCost: 1499,
+          condition: 'NEW',
+          status: 'AVAILABLE',
+        },
+        {
+          assetTag: 'AST-MON-002',
+          name: 'LG UltraFine 27"',
+          brand: 'LG',
+          model: '27UP850N',
+          serialNumber: 'LG27UF0002',
+          categoryId: catByCode.get('MONITOR').id,
+          purchaseDate: utcDate(2026, 10, 1),
+          purchaseCost: 480,
+          condition: 'NEW',
+          status: 'AVAILABLE',
+        },
+        {
+          assetTag: 'AST-PER-001',
+          name: 'Sony WH-1000XM5 Headset',
+          brand: 'Sony',
+          model: 'WH1000XM5',
+          categoryId: catByCode.get('PERIPH').id,
+          purchaseDate: utcDate(2026, 8, 20),
+          purchaseCost: 349,
+          condition: 'NEW',
+          status: 'AVAILABLE',
+        },
+      ],
+    });
+
+    await prisma.assetAllocation.createMany({
+      data: [
+        {
+          assetId: lap1.id,
+          employeeId: aaravEmp.id,
+          allocatedById: adminEmp.id,
+          allocatedAt: utcDate(2025, 3, 20),
+          allocationCondition: 'NEW',
+          accessories: '96W Charger, USB-C Cable, Sleeve',
+          acknowledgedAt: utcDate(2025, 3, 21),
+          status: 'ACKNOWLEDGED',
+        },
+        {
+          assetId: mon1.id,
+          employeeId: sofiaEmp.id,
+          allocatedById: adminEmp.id,
+          allocatedAt: utcDate(2025, 6, 5),
+          allocationCondition: 'NEW',
+          accessories: 'USB-C Hub Cable, Stand',
+          status: 'ALLOCATED',
+        },
+        // Owen Wright (NOTICE_PERIOD): pending submission & unreturned badge -> demonstrates Offboarding Asset Gate!
+        {
+          assetId: lap2.id,
+          employeeId: owenEmp.id,
+          allocatedById: adminEmp.id,
+          allocatedAt: utcDate(2024, 1, 12),
+          allocationCondition: 'GOOD',
+          accessories: '65W Charger, Carrying Case',
+          acknowledgedAt: utcDate(2024, 1, 13),
+          submissionRequestedAt: utcDate(2026, 12, 26),
+          submissionNote: 'Ready to hand over at HQ IT desk.',
+          status: 'SUBMISSION_PENDING',
+        },
+        {
+          assetId: badge1.id,
+          employeeId: owenEmp.id,
+          allocatedById: adminEmp.id,
+          allocatedAt: utcDate(2023, 11, 6),
+          allocationCondition: 'NEW',
+          status: 'ACKNOWLEDGED',
+          acknowledgedAt: utcDate(2023, 11, 6),
+        },
+      ],
+    });
+  }
+
   // Initial audit entry
   const auditCount = await prisma.auditLog.count();
   if (auditCount === 0) {

@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, Info, Loader2, X } from 'lucide-react';
 
 export function Button({
@@ -190,6 +190,15 @@ export function Textarea({ className = '', rows = 3, ...props }) {
 }
 
 export function Modal({ open, onClose, title, subtitle, size = 'md', children, footer }) {
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose?.();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
   const maxW = {
     sm: 'max-w-md',
@@ -199,7 +208,7 @@ export function Modal({ open, onClose, title, subtitle, size = 'md', children, f
   }[size] || 'max-w-xl';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : 'Dialog'}>
       <div className="fixed inset-0 bg-slate-900/45 backdrop-blur-[1px]" onClick={onClose} />
       <div className={`relative w-full ${maxW} bg-white rounded-2xl shadow-xl border border-slate-200 overflow-hidden animate-fade-in max-h-[90vh] flex flex-col`}>
         <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-slate-100 shrink-0">
@@ -209,6 +218,7 @@ export function Modal({ open, onClose, title, subtitle, size = 'md', children, f
           </div>
           <button
             type="button"
+            aria-label="Close modal"
             onClick={onClose}
             className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer"
           >
@@ -223,6 +233,97 @@ export function Modal({ open, onClose, title, subtitle, size = 'md', children, f
         )}
       </div>
     </div>
+  );
+}
+
+export function ConfirmDialog({
+  open,
+  onClose,
+  onConfirm,
+  title = 'Confirm Action',
+  message,
+  confirmLabel = 'Confirm',
+  variant = 'danger',
+  loading = false,
+}) {
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={title}
+      size="sm"
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose} disabled={loading}>Cancel</Button>
+          <Button variant={variant} loading={loading} onClick={onConfirm}>{confirmLabel}</Button>
+        </>
+      }
+    >
+      <p className="text-sm text-slate-600 leading-relaxed">{message}</p>
+    </Modal>
+  );
+}
+
+export function ReasonDialog({
+  open,
+  onClose,
+  onSubmit,
+  title = 'Provide a Reason',
+  subtitle,
+  label = 'Comment / Reason',
+  placeholder = 'Enter brief context...',
+  confirmLabel = 'Submit',
+  required = false,
+  variant = 'primary',
+}) {
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (open) setReason('');
+  }, [open]);
+
+  const handleConfirm = async () => {
+    if (required && !reason.trim()) return;
+    setBusy(true);
+    try {
+      await onSubmit(reason.trim());
+      onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={title}
+      subtitle={subtitle}
+      size="sm"
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose} disabled={busy}>Cancel</Button>
+          <Button
+            variant={variant}
+            loading={busy}
+            disabled={required && !reason.trim()}
+            onClick={handleConfirm}
+          >
+            {confirmLabel}
+          </Button>
+        </>
+      }
+    >
+      <Field label={label} required={required}>
+        <Textarea
+          rows={3}
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+          placeholder={placeholder}
+        />
+      </Field>
+    </Modal>
   );
 }
 

@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma } from '../../config/prisma.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/AppError.js';
-import { addUtcDays, round2, toUtcDateOnly } from '../../utils/dates.js';
+import { addUtcDays, calculateWorkingDays, getMonthRangeUtc, round2, toUtcDateOnly } from '../../utils/dates.js';
 import { computeLeaveBalance } from '../../utils/domainLogic.js';
 import { getActivePolicy } from '../../utils/policyHelper.js';
 import { recordAuditLog } from '../../utils/audit.js';
@@ -40,7 +40,10 @@ const updateTaskSchema = z.object({
 });
 
 async function calculateSettlementPreview(employeeId, year = new Date().getUTCFullYear()) {
-  const [policy, quotas, salary] = await Promise.all([
+  const now = new Date();
+  const { periodStart, periodEnd } = getMonthRangeUtc(year, now.getUTCMonth() + 1);
+
+  const [policy, quotas, salary, payslips, unreturnedAssets, pendingFeesAgg] = await Promise.all([
     getActivePolicy(),
     prisma.leaveQuota.findMany({
       where: { employeeId, year },
@@ -50,10 +53,29 @@ async function calculateSettlementPreview(employeeId, year = new Date().getUTCFu
       where: { employeeId, isActive: true },
       include: { components: { include: { component: true } } },
     }),
+    prisma.payslip.findMany({
+      where: {
+        employeeId,
+        status: { in: ['FINALIZED', 'PAID'] },
+        payrollRun: { year },
+      },
+      select: { overdrawnLeaveDays: true },
+    }),
+    prisma.assetAllocation.findMany({
+      where: {
+        employeeId,
+        status: { in: ['ALLOCATED', 'ACKNOWLEDGED', 'SUBMISSION_PENDING'] },
+      },
+      include: { asset: { select: { id: true, assetTag: true, name: true, status: true } } },
+    }),
+    prisma.assetAllocation.aggregate({
+      where: { employeeId, damageFee: { gt: 0 }, payrollDeductionApplied: false },
+      _sum: { damageFee: true },
+    }),
   ]);
 
   let leaveEncashmentDays = 0;
-  let overdrawnLeaveDeductionDays = 0;
+  let totalOverdrawnYtd = 0;
 
   for (const q of quotas) {
     if (!q.leaveType.isPaid) continue;
@@ -62,23 +84,42 @@ async function calculateSettlementPreview(employeeId, year = new Date().getUTCFu
       leaveEncashmentDays += bal.availableDays;
     }
     if (bal.overdrawnDays > 0) {
-      overdrawnLeaveDeductionDays += bal.overdrawnDays;
+      totalOverdrawnYtd += bal.overdrawnDays;
     }
   }
 
+  // Prevent double-deducting overdrawn leave days already deducted in finalized/paid payroll runs!
+  const alreadyDeductedOverdrawn = payslips.reduce((sum, p) => sum + Number(p.overdrawnLeaveDays || 0), 0);
+  const overdrawnLeaveDeductionDays = round2(Math.max(0, totalOverdrawnYtd - alreadyDeductedOverdrawn));
+
+  // Use dynamic working days from company policy instead of hardcoded 22
+  const monthWorkingDays = calculateWorkingDays({
+    startDate: periodStart,
+    endDate: periodEnd,
+    weekendDays: policy?.weekendDays || [0, 6],
+    holidays: policy?.holidays || [],
+  }).workingDays;
+
   const baseSalary = salary?.baseSalary || 0;
-  const dailyRate = baseSalary / 22;
+  const dailyRate = baseSalary / Math.max(1, monthWorkingDays);
   const encashmentAmount = round2(leaveEncashmentDays * dailyRate);
   const overdrawnDeduction = round2(overdrawnLeaveDeductionDays * dailyRate);
-  const estimatedFinalSettlement = round2(baseSalary + encashmentAmount - overdrawnDeduction);
+  const pendingAssetDamageFee = round2(pendingFeesAgg._sum.damageFee || 0);
+  const estimatedFinalSettlement = round2(
+    Math.max(0, baseSalary + encashmentAmount - overdrawnDeduction - pendingAssetDamageFee)
+  );
 
   return {
     baseSalary: round2(baseSalary),
+    monthWorkingDays,
     dailyRate: round2(dailyRate),
     leaveEncashmentDays: round2(leaveEncashmentDays),
-    overdrawnLeaveDeductionDays: round2(overdrawnLeaveDeductionDays),
+    overdrawnLeaveDeductionDays,
+    alreadyDeductedOverdrawn: round2(alreadyDeductedOverdrawn),
     encashmentAmount,
     overdrawnDeduction,
+    pendingAssetDamageFee,
+    unreturnedAssets,
     estimatedFinalSettlement,
   };
 }
@@ -116,11 +157,26 @@ router.get(
       },
     });
 
+    const employeeIds = cases.map((c) => c.employeeId);
+    const activeAllocations = await prisma.assetAllocation.findMany({
+      where: {
+        employeeId: { in: employeeIds },
+        status: { in: ['ALLOCATED', 'ACKNOWLEDGED', 'SUBMISSION_PENDING'] },
+      },
+      include: { asset: { select: { id: true, assetTag: true, name: true, status: true } } },
+    });
+    const assetsByEmp = activeAllocations.reduce((acc, a) => {
+      acc[a.employeeId] = acc[a.employeeId] || [];
+      acc[a.employeeId].push(a);
+      return acc;
+    }, {});
+
     const data = cases.map((c) => {
       const total = c.tasks.length;
       const done = c.tasks.filter((t) => t.status === 'COMPLETED' || t.status === 'SKIPPED').length;
       return {
         ...c,
+        unreturnedAssets: assetsByEmp[c.employeeId] || [],
         progress: { total, done, percent: total > 0 ? Math.round((done / total) * 100) : 0 },
       };
     });
@@ -260,6 +316,21 @@ router.post(
     if (incomplete.length > 0) {
       throw AppError.badRequest(
         `Complete all mandatory clearance tasks first (${incomplete.length} remaining).`
+      );
+    }
+
+    // Asset Return Clearance Gate: block completion while company assets remain unsubmitted!
+    const unreturned = await prisma.assetAllocation.findMany({
+      where: {
+        employeeId: offCase.employeeId,
+        status: { in: ['ALLOCATED', 'ACKNOWLEDGED', 'SUBMISSION_PENDING'] },
+      },
+      include: { asset: { select: { assetTag: true, name: true } } },
+    });
+    if (unreturned.length > 0) {
+      const list = unreturned.map((u) => `${u.asset.assetTag} (${u.asset.name})`).join(', ');
+      throw AppError.badRequest(
+        `Cannot complete exit: ${unreturned.length} allocated asset(s) have not been submitted/cleared yet: ${list}`
       );
     }
 

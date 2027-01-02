@@ -4,6 +4,7 @@ import { prisma } from './config/prisma.js';
 
 const server = app.listen(env.port, () => {
   console.log(`HRMS API listening on http://localhost:${env.port} (${env.nodeEnv})`);
+  console.log(`Swagger Docs available at http://localhost:${env.port}/api/docs`);
 });
 
 async function shutdown(signal) {

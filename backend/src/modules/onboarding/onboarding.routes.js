@@ -6,7 +6,7 @@ import { AppError } from '../../utils/AppError.js';
 import { addUtcDays, toUtcDateOnly } from '../../utils/dates.js';
 import { recordAuditLog } from '../../utils/audit.js';
 import { authenticate } from '../../middleware/auth.js';
-import { requirePermission } from '../../middleware/rbac.js';
+import { hasPermission, requireAnyPermission, requirePermission } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
 
 const router = Router();
@@ -93,12 +93,17 @@ router.delete(
   })
 );
 
-// Onboarding Plans
+// Onboarding Plans (scoped: standard employees only see their own plan!)
 router.get(
   '/plans',
-  requirePermission('onboarding:read'),
+  requireAnyPermission('onboarding:read_own', 'onboarding:read'),
   asyncHandler(async (req, res) => {
+    const canReadAll = hasPermission(req.user, 'onboarding:read');
     const where = {};
+    if (!canReadAll) {
+      if (!req.user.employeeId) return res.json({ success: true, data: [] });
+      where.employeeId = req.user.employeeId;
+    }
     if (req.query.status) where.status = String(req.query.status);
     const plans = await prisma.onboardingPlan.findMany({
       where,
@@ -168,6 +173,18 @@ router.post(
       });
     }
 
+    // Resolve role-based auto-assign map from ChecklistTemplateItem.ownerRole
+    const emp = await prisma.employee.findUnique({ where: { id: req.body.employeeId } });
+    const hrUser = await prisma.user.findFirst({
+      where: { isActive: true, roles: { some: { role: { slug: 'hr-manager' } } }, employeeId: { not: null } },
+      select: { employeeId: true },
+    });
+    const roleOwnerMap = {
+      hr: hrUser?.employeeId || null,
+      manager: emp?.managerId || null,
+      employee: req.body.employeeId,
+    };
+
     const plan = await prisma.onboardingPlan.create({
       data: {
         employeeId: req.body.employeeId,
@@ -183,6 +200,7 @@ router.post(
                 title: item.title,
                 description: item.description,
                 category: item.category,
+                assignedToId: roleOwnerMap[String(item.ownerRole || '').toLowerCase()] || null,
                 dueDate: addUtcDays(startDate, item.dueOffsetDays),
                 isMandatory: item.isMandatory,
                 sortOrder: item.sortOrder,
